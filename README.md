@@ -38,8 +38,10 @@ On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or
 | `kiln test` | Build and run every test program in `tests/` (alias `t`). `kiln test math` runs only tests with `math` in the file name. |
 | `kiln build --compiler <name>` | Build, run or test with another compiler just this once. Its output goes to `target/<name>/`, so switching back costs nothing. |
 | `kiln build -p <name>` | In a workspace, build, run or test one member from anywhere in it. |
-| `kiln build --profile <name>` | Build with a profile from `[profile.*]`, such as `development` or `shipping`. `--release` is `--profile release`. |
-| `kiln build -F tracy=off,editor` | Turn features on or off for this build. |
+| `kiln build --profile <name>` | Build with one of your profiles. `--release` is `--profile release`. |
+| `kiln build -F name,other=off` | Turn your features on or off for this build. |
+| `kiln profile add <name>` | Define or change a profile, such as `kiln profile add profiling --inherits release --debug-info`. Also `list` and `remove`. |
+| `kiln feature add <name>` | Define or change a feature, such as `kiln feature add logging -D APP_LOGGING --default debug`. Also `list` and `remove`. |
 | `kiln info` | Show the projects, profiles and features, and which features are on for a profile. |
 | `kiln fmt` | Format `src/`, `include/` and `tests/` with clang-format. `--check` only reports. |
 | `kiln toolchain list` | Show every compiler kiln can use, its version and whether it supports C++26 reflection. |
@@ -127,54 +129,96 @@ emu/
 - Every member builds into the workspace's `target/`, so a library like raylib is compiled once for all of them, and `compile_commands.json` sits at the root where clangd finds it from any member.
 - The compiler comes from `[build] compiler` in the workspace's `kiln.toml` (or `--compiler`), since everything is one build. Other settings such as `std`, `warnings`, `defines` and `pch` stay per member.
 
-## Engine-scale projects
+## Profiles, features and larger projects
 
-These settings are for large codebases such as a game engine: shared modules, several build configurations, optional features and code generation. [docs/lumina-parity.md](docs/lumina-parity.md) maps them onto LuminaEngine's build tool.
-
-### Shared libraries and monolithic builds
-
-`kind = "shared"` builds a DLL or `.so`. kiln defines `<NAME>_API` for it (`RUNTIME_API` for a project named `runtime`) as `__declspec(dllexport)` inside the library, `__declspec(dllimport)` for its users, and default visibility on Linux, where everything else is hidden. Static libraries get an empty `<NAME>_API`, so the same headers work either way. Set `export-macro = "MY_API"` to rename it or `export-macro = false` for third-party code that brings its own.
-
-A profile with `monolithic = true` builds every shared project as a static library instead, so a shipping build is one executable. When a build has shared libraries, kiln switches to the DLL C runtime on MSVC and copies MinGW's runtime DLLs next to the programs.
+kiln has no built-in features and only two built-in profiles, `debug` and `release`. Everything else is yours to define, in the `kiln.toml` of a project or of a workspace, by hand or with `kiln profile` and `kiln feature`.
 
 ### Profiles
 
+A profile is a named way to build: how much to optimize, whether to keep debug info, extra defines and so on.
+
+```powershell
+kiln profile add profiling --inherits release --debug-info -D APP_PROFILING
+kiln profile add final --inherits release --lto --monolithic -D APP_FINAL --output-dir "bin/{profile}"
+kiln build --profile profiling
+```
+
+That writes:
+
 ```toml
-[profile.development]
+[profile.profiling]
 inherits = "release"
 debug-info = true
-suffix = "-Development"
-defines = ["LE_DEVELOPMENT"]
+defines = ["APP_PROFILING"]
 
-[profile.shipping]
+[profile.final]
 inherits = "release"
 lto = true
 monolithic = true
-defines = ["LE_SHIPPING"]
+output-dir = "bin/{profile}"
+defines = ["APP_FINAL"]
 ```
 
-`debug` and `release` always exist and can be extended the same way. A profile can set `optimize`, `debug-info`, `lto`, `monolithic`, `unity`, `suffix`, `defines` and `flags`. Each profile builds into its own `target/<profile>/`.
+| Profile setting | What it does |
+|---|---|
+| `inherits` | The profile to start from, `debug`, `release` or one of yours. Defines, flags and features add up along the chain. |
+| `optimize`, `debug-info` | Optimize the code, keep debug information. |
+| `lto` | Link-time optimization. |
+| `monolithic` | Build every shared library as a static one, so the result is one executable. |
+| `unity` | Turn unity builds on or off for every project. |
+| `features` | Features this profile turns on. |
+| `defines`, `flags` | Defines and compiler flags for every project in the build. |
+| `suffix` | Added to program and shared library names, such as `-Profiling` for `game-Profiling.exe`. |
+| `output-dir` | Where programs and shared libraries go. See output folders below. |
+
+`debug` and `release` can be extended the same way (`kiln profile add debug -D APP_CHECKS`), and `kiln profile remove debug` puts them back. `kiln profile list` shows every profile, and a profile another one inherits from cannot be removed.
 
 ### Features
 
-```toml
-[features.tracy]
-default = ["debug", "development"]
-defines = ["LUMINA_WITH_TRACY"]
-description = "CPU profiler"
+A feature is a named switch you turn on or off per build. kiln only knows the features you define.
 
-[features.editor]
-defines = ["WITH_EDITOR=1"]
-suffix = "-Editor"
+```powershell
+kiln feature add logging --default debug -D APP_LOGGING --description "verbose logging"
+kiln feature add tools -D APP_TOOLS=1 --suffix -Tools
+kiln build -F tools
+kiln build -F logging=off
 ```
 
-`default` is `true`, `false` or a list of profiles that turn the feature on. `-F tracy=off` or `-F editor` changes it for one build. Features reach the code through `defines`, and they can switch parts of the build:
+```toml
+[features.logging]
+default = ["debug"]
+defines = ["APP_LOGGING"]
+description = "verbose logging"
 
-- `editor = { path = "../Editor", feature = "editor" }` only links Editor when the feature is on.
-- `required-features = ["editor"]` under `[package]` leaves a whole project out of the build without the feature.
-- `[build.when.devui]` and `[build.without.devui]` hold any `[build]` settings to add while a feature is on or off, such as `exclude = ["Source/Tools/UI"]`.
+[features.tools]
+defines = ["APP_TOOLS=1"]
+suffix = "-Tools"
+```
 
-Profile and feature suffixes join into the output name, so `-F editor --profile development` builds `game-Editor-Development.exe` and `runtime-Editor-Development.dll`. In a workspace, profiles and features live in the workspace's `kiln.toml`.
+`default` is `true`, `false` or the profiles that turn the feature on, and a profile's `features` list turns it on too. `-F name`, `-F name=off` and `-F name=auto` change it for one build. Besides its `defines`, a feature can switch parts of the build:
+
+- `tools = { path = "../tools", feature = "tools" }` only links the dependency while the feature is on.
+- `required-features = ["tools"]` under `[package]` leaves a whole project out of the build without it.
+- `[build.when.tools]` and `[build.without.tools]` hold any `[build]` settings to add while it is on or off, such as `exclude = ["src/debug_ui"]`.
+
+Feature suffixes come before the profile's, so `-F tools --profile profiling` builds `game-Tools-Profiling.exe`. `kiln info` shows which features are on in a profile, and a feature still used somewhere cannot be removed.
+
+### Output folders
+
+Programs and shared libraries go to `target/<profile>/` unless you choose a folder:
+
+```toml
+[output]
+dir = "bin/{platform}-{arch}"
+```
+
+The folder is relative to the project or workspace and can use `{profile}`, `{platform}` (`windows`, `linux` or `macos`), `{arch}` (`x86_64`, `aarch64`) and `{compiler}`. A profile's `output-dir` overrides it. If two profiles share a folder, give them different suffixes so their files do not overwrite each other. A build with `--compiler` goes into a subfolder named after the compiler unless the template uses `{compiler}`. `kiln clean` only deletes `target/`.
+
+### Shared libraries and monolithic builds
+
+`kind = "shared"` builds a DLL or `.so`. kiln defines `<NAME>_API` for it (`CORE_API` for a project named `core`) as `__declspec(dllexport)` inside the library, `__declspec(dllimport)` for its users, and default visibility on Linux, where everything else is hidden. Static libraries get an empty `<NAME>_API`, so the same headers work either way. Set `export-macro = "MY_API"` to rename it or `export-macro = false` for third-party code that brings its own.
+
+A profile with `monolithic = true` builds every shared project as a static library. When a build has shared libraries, kiln switches to the DLL C runtime on MSVC and copies MinGW's runtime DLLs next to the programs.
 
 ### Build settings reference
 
@@ -206,21 +250,32 @@ Dependencies take `private = true` (not passed on to users), `feature = "x"` and
 
 ```toml
 [[generate]]
-name = "reflection"
-tool = "reflector"
+name = "bindings"
+tool = "codegen"
 args = ["{description}", "{output}"]
 ```
 
-Before compiling the project, kiln builds the workspace program named by `tool` and runs it with `{description}` pointing to a JSON file describing the project: its name, kind, root, output folder, profile, features, defines, include folders, sources and headers. The tool writes C++ into `{output}`. kiln compiles every source file it finds there into the project and adds the folder to its include path. The step reruns only when the tool, its arguments or the project's sources and headers change, or the files listed in `inputs`. `command = "path/to/tool"` runs a program from outside the workspace instead.
+Before compiling the project, kiln builds the workspace program named by `tool` and runs it with `{description}` pointing to a JSON file describing the project: its name, kind, root, output folder, profile, features, defines, include folders, sources and headers. The tool writes C++ into `{output}`. kiln compiles every source file it finds there into the project and adds the folder to its include path. The step reruns only when the tool, its arguments or the project's sources and headers change, or the files listed in `inputs`. `command = "path/to/tool"` runs a program from outside the workspace instead, and `{root}`, `{name}` and `{profile}` work in `args` too.
+
+### Post-build steps
+
+```toml
+[[post-build]]
+name = "stage"
+command = "cmake"
+args = ["-E", "copy", "{output}", "{root}/dist/{name}{suffix}.exe"]
+```
+
+A project's `[[post-build]]` steps run after it is built, with `{output}` set to the exact file the build produced. The same table in a workspace's `kiln.toml` runs after the whole build and can name any project's file as `{artifact:<project>}`. `{output_dir}`, `{root}`, `{name}`, `{profile}` and `{suffix}` work in both. `tool = "<program>"` runs a program from the workspace, which kiln builds first. A step runs again only when the files it uses or its arguments change, and it is skipped by `kiln test`.
 
 ### Layering rules
 
 ```toml
 [workspace]
-forbid = [{ project = "runtime", dependency = "editor", reason = "the runtime is what ships" }]
+forbid = [{ project = "core", dependency = "tools", reason = "core ships without the tools" }]
 ```
 
-The build stops if `runtime` reaches `editor` through any chain of dependencies, and says which chain.
+The build stops if `core` reaches `tools` through any chain of dependencies, and says which chain.
 
 ## Compilers and toolchains
 

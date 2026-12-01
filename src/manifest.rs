@@ -36,10 +36,14 @@ pub struct Manifest {
     pub build: BuildSettings,
     #[serde(default)]
     pub generate: Vec<GenerateStep>,
+    #[serde(default, rename = "post-build")]
+    pub post_build: Vec<PostBuildStep>,
     #[serde(default)]
     pub profile: BTreeMap<String, ProfileDef>,
     #[serde(default)]
     pub features: BTreeMap<String, FeatureDef>,
+    #[serde(default)]
+    pub output: OutputSettings,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -249,6 +253,22 @@ impl BuildSettings {
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+pub struct PostBuildStep {
+    pub name: Option<String>,
+    pub tool: Option<String>,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSettings {
+    pub dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct GenerateStep {
     pub name: Option<String>,
     pub tool: Option<String>,
@@ -269,6 +289,9 @@ pub struct ProfileDef {
     pub monolithic: Option<bool>,
     pub unity: Option<bool>,
     pub suffix: Option<String>,
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub features: Vec<String>,
     #[serde(default)]
     pub defines: Vec<String>,
     #[serde(default)]
@@ -431,6 +454,10 @@ pub struct WorkspaceManifest {
     pub profile: BTreeMap<String, ProfileDef>,
     #[serde(default)]
     pub features: BTreeMap<String, FeatureDef>,
+    #[serde(default, rename = "post-build")]
+    pub post_build: Vec<PostBuildStep>,
+    #[serde(default)]
+    pub output: OutputSettings,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -475,6 +502,7 @@ pub fn load_any(root: &Path) -> Result<AnyManifest> {
     }
     let workspace: WorkspaceManifest = toml::from_str(&text).with_context(invalid)?;
     validate_profiles_and_features(&workspace.profile, &workspace.features).with_context(invalid)?;
+    validate_post_build(&workspace.post_build).with_context(invalid)?;
     Ok(AnyManifest::Workspace(workspace))
 }
 
@@ -497,6 +525,15 @@ pub fn add_workspace_member(workspace_root: &Path, member: &str) -> Result<bool>
     members.push(member);
     write_document(&path, &document)?;
     Ok(true)
+}
+
+fn validate_post_build(steps: &[PostBuildStep]) -> Result<()> {
+    for step in steps {
+        if step.tool.is_some() == step.command.is_some() {
+            bail!("each [[post-build]] step needs exactly one of `tool` (a program in the workspace) or `command`");
+        }
+    }
+    Ok(())
 }
 
 fn validate_profiles_and_features(profiles: &BTreeMap<String, ProfileDef>, features: &BTreeMap<String, FeatureDef>) -> Result<()> {
@@ -534,6 +571,7 @@ pub fn parse(text: &str) -> Result<Manifest> {
             bail!("each [[generate]] step needs exactly one of `tool` (a program in the workspace) or `command`");
         }
     }
+    validate_post_build(&manifest.post_build)?;
     validate_profiles_and_features(&manifest.profile, &manifest.features)?;
     manifest.build.apply_platform(current_platform());
     Ok(manifest)
@@ -677,16 +715,16 @@ mod tests {
 
             [dependencies]
             always = { path = "../always" }
-            aftermath = { path = "../aftermath", feature = "aftermath" }
+            reporter = { path = "../reporter", feature = "crash-reports" }
             winonly = { path = "../winonly", platform = "windows" }
             "#,
         )
         .unwrap();
         let none = BTreeSet::new();
-        let with_aftermath: BTreeSet<String> = ["aftermath".to_owned()].into();
+        let with_reports: BTreeSet<String> = ["crash-reports".to_owned()].into();
         assert!(manifest.dependencies["always"].is_active(&none));
-        assert!(!manifest.dependencies["aftermath"].is_active(&none));
-        assert!(manifest.dependencies["aftermath"].is_active(&with_aftermath));
+        assert!(!manifest.dependencies["reporter"].is_active(&none));
+        assert!(manifest.dependencies["reporter"].is_active(&with_reports));
         assert_eq!(manifest.dependencies["winonly"].is_active(&none), cfg!(windows));
         assert_eq!(manifest.build.export_macro_name(&manifest.package).as_deref(), Some("RUNTIME_API"));
     }
@@ -699,22 +737,22 @@ mod tests {
             name = "runtime"
             kind = "shared"
 
-            [build.when.devui]
-            public-defines = ["LUMINA_DEVUI"]
+            [build.when.dev-tools]
+            public-defines = ["APP_DEV_TOOLS"]
 
-            [build.without.devui]
-            exclude = ["Source/Tools/UI/ImGui"]
+            [build.without.dev-tools]
+            exclude = ["src/tools/panels"]
             "#,
         )
         .unwrap();
-        let mut with_devui = manifest.build.clone();
-        with_devui.apply_features(&["devui".to_owned()].into());
-        assert_eq!(with_devui.public_defines, ["LUMINA_DEVUI"]);
-        assert!(with_devui.exclude.is_empty());
+        let mut with_tools = manifest.build.clone();
+        with_tools.apply_features(&["dev-tools".to_owned()].into());
+        assert_eq!(with_tools.public_defines, ["APP_DEV_TOOLS"]);
+        assert!(with_tools.exclude.is_empty());
         let mut without = manifest.build.clone();
         without.apply_features(&BTreeSet::new());
         assert!(without.public_defines.is_empty());
-        assert_eq!(without.exclude, ["Source/Tools/UI/ImGui"]);
+        assert_eq!(without.exclude, ["src/tools/panels"]);
     }
 
     #[test]

@@ -2,7 +2,8 @@ use crate::builder::{self, BuildOptions, Goal};
 use crate::cmake_gen;
 use crate::config;
 use crate::fetch;
-use crate::manifest::{self, DependencySpec, FeatureDefault, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::configure;
+use crate::manifest::{self, DependencySpec, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
 use crate::profile;
 use crate::project::Project;
 use crate::registry::{self, RegistryEntry, REGISTRY};
@@ -161,13 +162,13 @@ pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[St
     if let (Some(wanted), true, true) = (filter, planned.is_empty(), any_tests) {
         bail!("no test has `{wanted}` in its file name");
     }
-    let binary_dir = builder::build(&project, &selection, options, Goal::Tests)?.binary_dir;
+    let output = builder::build(&project, &selection, options, Goal::Tests)?;
 
     let mut failed = Vec::new();
     for (index, test) in &planned {
         let member = &project.members[*index];
         let name = cmake_gen::test_name(test);
-        let executable = builder::test_executable_path(&binary_dir, member, test);
+        let executable = output.test_executable(member, test);
         let shown = test.strip_prefix(&project.root).unwrap_or(test).to_string_lossy().replace('\\', "/");
         ui::status("Running", &shown);
         let status = Command::new(&executable)
@@ -406,7 +407,7 @@ pub fn fmt(cwd: &Path, check: bool) -> Result<ExitCode> {
 pub fn info(cwd: &Path, options: &BuildOptions) -> Result<()> {
     let project = Project::locate(cwd)?;
     let chosen = profile::resolve_profile(options.profile_name(), &project.profiles)?;
-    let features = profile::resolve_features(&project.features, &chosen.name, &options.features)?;
+    let features = profile::resolve_features(&project.features, &chosen, &options.features)?;
     let heading = if project.is_workspace { "Workspace" } else { "Project" };
     println!("{heading} {}", project.root.display());
 
@@ -423,34 +424,8 @@ pub fn info(cwd: &Path, options: &BuildOptions) -> Result<()> {
         println!("  {:<20} {kind}{state}", member.name());
     }
 
-    println!("\nProfiles (pick with --profile <name>):");
-    for name in profile::profile_names(&project.profiles) {
-        let resolved = profile::resolve_profile(&name, &project.profiles)?;
-        let mut traits = vec![resolved.cmake_build_type().to_owned()];
-        if resolved.lto {
-            traits.push("lto".to_owned());
-        }
-        if resolved.monolithic {
-            traits.push("monolithic".to_owned());
-        }
-        let marker = if name == chosen.name { "*" } else { " " };
-        println!(" {marker}{:<19} {}", name, traits.join(", "));
-    }
-
-    if project.features.is_empty() {
-        println!("\nNo [features] defined.");
-        return Ok(());
-    }
-    println!("\nFeatures for profile `{}` (change with -F name, -F name=off):", chosen.name);
-    for (name, def) in &project.features {
-        let default = match &def.default {
-            FeatureDefault::Always(true) => "on by default".to_owned(),
-            FeatureDefault::Always(false) => "off by default".to_owned(),
-            FeatureDefault::InProfiles(profiles) => format!("on by default in {}", profiles.join(", ")),
-        };
-        let state = if features.active.contains(name) { "on " } else { "off" };
-        let description = def.description.as_deref().map(|text| format!(", {text}")).unwrap_or_default();
-        println!("  {state} {name:<18} {default}{description}");
-    }
-    Ok(())
+    println!();
+    configure::print_profiles(&project, Some(&chosen.name))?;
+    println!();
+    configure::print_features(&project, &chosen.name, &options.features)
 }

@@ -1,7 +1,9 @@
 use crate::cmake_gen::{self, Generated, Plan, TestLayout};
 use crate::codegen::{self, Job};
 use crate::manifest::Manifest;
+use crate::manifest::current_platform;
 use crate::msvc;
+use crate::postbuild::{self, PostContext, PostJob};
 use crate::profile::{self, Profile};
 use crate::project::{Member, Project};
 use crate::resolve::{self, missing_features, Graph};
@@ -69,18 +71,39 @@ fn with_environment<'a>(command: &'a mut Command, environment: &[(String, String
 }
 
 pub struct BuildOutput {
-    pub binary_dir: PathBuf,
+    pub output_dir: PathBuf,
     pub suffix: String,
 }
 
 impl BuildOutput {
     pub fn executable(&self, member: &Member) -> PathBuf {
-        self.binary_dir.join(format!("{}{}{}", member.name(), self.suffix, std::env::consts::EXE_SUFFIX))
+        self.output_dir.join(format!("{}{}{}", member.name(), self.suffix, std::env::consts::EXE_SUFFIX))
+    }
+
+    pub fn test_executable(&self, member: &Member, test: &Path) -> PathBuf {
+        self.output_dir.join(format!("{}{}", cmake_gen::test_output_name(member.name(), test), std::env::consts::EXE_SUFFIX))
     }
 }
 
-pub fn test_executable_path(binary_dir: &Path, member: &Member, test: &Path) -> PathBuf {
-    binary_dir.join(format!("{}{}", cmake_gen::test_output_name(member.name(), test), std::env::consts::EXE_SUFFIX))
+fn sanitize_folder(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+pub fn output_dir_for(project: &Project, profile: &Profile, options: &BuildOptions, binary_dir: &Path) -> PathBuf {
+    let Some(template) = profile.output_dir.as_ref().or(project.output_dir.as_ref()) else {
+        return binary_dir.to_path_buf();
+    };
+    let compiler = options.compiler.as_deref().or(project.compiler.as_deref()).unwrap_or("default");
+    let expanded = template
+        .replace("{profile}", &profile.name)
+        .replace("{platform}", current_platform())
+        .replace("{arch}", std::env::consts::ARCH)
+        .replace("{compiler}", &sanitize_folder(compiler));
+    let dir: PathBuf = project.root.join(expanded).components().collect();
+    match &options.compiler {
+        Some(chosen) if !template.contains("{compiler}") => dir.join(sanitize_folder(chosen)),
+        _ => dir,
+    }
 }
 
 fn check_member(member: &Member, layout: &TestLayout) -> Result<()> {
@@ -101,11 +124,7 @@ fn check_member(member: &Member, layout: &TestLayout) -> Result<()> {
 
 fn binary_dir_for(target_dir: &Path, options: &BuildOptions, profile: &str) -> PathBuf {
     match &options.compiler {
-        Some(compiler) => {
-            let folder: String =
-                compiler.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-            target_dir.join(folder).join(profile)
-        }
+        Some(compiler) => target_dir.join(sanitize_folder(compiler)).join(profile),
         None => target_dir.join(profile),
     }
 }
@@ -206,7 +225,7 @@ fn copy_runtime_files(units: &[UnitRef<'_>], binary_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_mingw_runtime(binary_dir: &Path) -> Result<()> {
+fn copy_mingw_runtime(binary_dir: &Path, output_dir: &Path) -> Result<()> {
     let Ok(cache) = fs::read_to_string(binary_dir.join("CMakeCache.txt")) else {
         return Ok(());
     };
@@ -219,7 +238,7 @@ fn copy_mingw_runtime(binary_dir: &Path) -> Result<()> {
     for dll in MINGW_RUNTIME_DLLS {
         let source = compiler_dir.join(dll);
         if source.is_file() {
-            copy_if_changed(&source, &binary_dir.join(dll))?;
+            copy_if_changed(&source, &output_dir.join(dll))?;
         }
     }
     Ok(())
@@ -281,7 +300,7 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
     warn_ignored_member_settings(project);
 
     let profile = profile::resolve_profile(options.profile_name(), &project.profiles)?;
-    let features = profile::resolve_features(&project.features, &profile.name, &options.features)?;
+    let features = profile::resolve_features(&project.features, &profile, &options.features)?;
     let configured = project.configured(&features.active)?;
     let project = &configured;
     let output_suffix = format!("{}{}", features.suffix, profile.suffix.as_deref().unwrap_or_default());
@@ -313,7 +332,10 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
     let target_dir = project.root.join("target");
     let source_dir = target_dir.join("kiln");
     let binary_dir = binary_dir_for(&target_dir, options, &profile.name);
-    let shown_dir = binary_dir.strip_prefix(&project.root).unwrap_or(&binary_dir).to_string_lossy().replace('\\', "/");
+    let output_dir = output_dir_for(project, &profile, options, &binary_dir);
+    fs::create_dir_all(&output_dir).with_context(|| format!("could not create {}", output_dir.display()))?;
+    let shown = |dir: &Path| dir.strip_prefix(&project.root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
+    let shown_dir = shown(&binary_dir);
     let toolchain = Toolchain::select(options.compiler.as_deref(), project.compiler.as_deref())?;
     let stamp_path = binary_dir.join("kiln-toolchain.txt");
     if binary_dir.join("build.ninja").is_file() && fs::read_to_string(&stamp_path).ok().as_deref() != Some(toolchain.stamp().as_str()) {
@@ -357,6 +379,7 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
             profile: &profile,
             feature_defines: &features.defines,
             output_suffix: &output_suffix,
+            output_dir: &output_dir,
             generated,
         };
         write_if_changed(&source_dir.join("CMakeLists.txt"), &cmake_gen::generate(&plan)?)?;
@@ -381,9 +404,9 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
         }
         if !tools.is_empty() {
             session.compile(&tools, &format!("{} (code generators)", tools.join(", ")))?;
-            copy_runtime_files(&unit_refs, &binary_dir)?;
+            copy_runtime_files(&unit_refs, &output_dir)?;
             if uses_shared && cfg!(windows) {
-                copy_mingw_runtime(&binary_dir)?;
+                copy_mingw_runtime(&binary_dir, &output_dir)?;
             }
         }
         let global_defines: Vec<String> = profile.defines.iter().chain(&features.defines).cloned().collect();
@@ -395,7 +418,7 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
         };
         for job in &jobs {
             let tool_path = match (&job.step.tool, &job.step.command) {
-                (Some(tool), _) => binary_dir.join(format!("{tool}{output_suffix}{}", std::env::consts::EXE_SUFFIX)),
+                (Some(tool), _) => output_dir.join(format!("{tool}{output_suffix}{}", std::env::consts::EXE_SUFFIX)),
                 (None, Some(command)) => {
                     let local = job.root.join(command);
                     if local.is_file() {
@@ -411,24 +434,82 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
         uses_shared = write_cmake(&collect_generated())?;
     }
 
+    let post_jobs: Vec<PostJob<'_>> = if goal == Goal::Program {
+        let mut found: Vec<PostJob<'_>> = unit_refs
+            .iter()
+            .flat_map(|unit| {
+                unit.manifest.post_build.iter().enumerate().map(|(index, step)| PostJob {
+                    owner: Some(unit.manifest.package.name.as_str()),
+                    root: unit.root,
+                    index,
+                    step,
+                })
+            })
+            .collect();
+        found.extend(project.post_build.iter().enumerate().map(|(index, step)| PostJob { owner: None, root: &project.root, index, step }));
+        found
+    } else {
+        Vec::new()
+    };
+    let mut targets = targets;
+    for job in &post_jobs {
+        if let Some(tool) = &job.step.tool {
+            let index = project.find_member(tool).with_context(|| format!("the [[post-build]] tool of `{}`", job.owner.unwrap_or("the workspace")))?;
+            if project.members[index].manifest.package.kind.is_library() || !active[index] {
+                bail!("the [[post-build]] tool `{tool}` must be a program in this workspace that is being built");
+            }
+            if !targets.is_empty() && !targets.contains(tool) {
+                targets.push(tool.clone());
+            }
+        }
+    }
+
     let what = match goal {
         Goal::Program => session.described.clone(),
         Goal::Tests => format!("{} tests", session.described),
     };
     session.compile(&targets, &what)?;
 
-    copy_runtime_files(&unit_refs, &binary_dir)?;
+    copy_runtime_files(&unit_refs, &output_dir)?;
     if uses_shared && cfg!(windows) {
-        copy_mingw_runtime(&binary_dir)?;
+        copy_mingw_runtime(&binary_dir, &output_dir)?;
     }
     if let Ok(contents) = fs::read_to_string(binary_dir.join("compile_commands.json")) {
         write_if_changed(&project.root.join("compile_commands.json"), &contents)?;
     }
+
+    if !post_jobs.is_empty() {
+        let artifacts = postbuild::read_artifacts(&binary_dir);
+        let context = PostContext {
+            binary_dir: &binary_dir,
+            output_dir: &output_dir,
+            profile: &profile.name,
+            suffix: &output_suffix,
+            artifacts: &artifacts,
+        };
+        for job in &post_jobs {
+            let tool_path = match (&job.step.tool, &job.step.command) {
+                (Some(tool), _) => output_dir.join(format!("{tool}{output_suffix}{}", std::env::consts::EXE_SUFFIX)),
+                (None, Some(command)) => {
+                    let local = job.root.join(command);
+                    if local.is_file() {
+                        local
+                    } else {
+                        PathBuf::from(command)
+                    }
+                }
+                (None, None) => unreachable!("checked when the manifest was loaded"),
+            };
+            postbuild::run(job, &tool_path, &context)?;
+        }
+    }
+
     let feature_note = if features.active.is_empty() {
         String::new()
     } else {
         format!(", features {}", features.active.iter().cloned().collect::<Vec<_>>().join(", "))
     };
-    ui::status("Finished", &format!("{shown_dir} in {:.1}s{feature_note}", started.elapsed().as_secs_f32()));
-    Ok(BuildOutput { binary_dir, suffix: output_suffix })
+    let location = if output_dir == binary_dir { shown_dir } else { shown(&output_dir) };
+    ui::status("Finished", &format!("{location} in {:.1}s{feature_note}", started.elapsed().as_secs_f32()));
+    Ok(BuildOutput { output_dir, suffix: output_suffix })
 }

@@ -2,10 +2,12 @@ mod builder;
 mod cmake_gen;
 mod codegen;
 mod commands;
+mod configure;
 mod config;
 mod fetch;
 mod manifest;
 mod msvc;
+mod postbuild;
 mod profile;
 mod project;
 mod registry;
@@ -88,6 +90,16 @@ enum Command {
         #[command(flatten)]
         options: BuildOptions,
     },
+    #[command(about = "List, add, change or remove build profiles")]
+    Profile {
+        #[command(subcommand)]
+        action: configure::ProfileAction,
+    },
+    #[command(about = "List, add, change or remove features")]
+    Feature {
+        #[command(subcommand)]
+        action: configure::FeatureAction,
+    },
 }
 
 fn main() -> ExitCode {
@@ -116,6 +128,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Update { name } => commands::update(&cwd, name.as_deref())?,
         Command::Toolchain { action } => commands::toolchain(&action)?,
         Command::Info { options } => commands::info(&cwd, &options)?,
+        Command::Profile { action } => configure::profile(&cwd, &action)?,
+        Command::Feature { action } => configure::feature(&cwd, &action)?,
     }
     Ok(ExitCode::SUCCESS)
 }

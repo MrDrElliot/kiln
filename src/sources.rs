@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx"];
 pub const HEADER_EXTENSIONS: &[&str] = &["h", "hh", "hpp", "hxx", "inl", "ipp"];
 const DEFAULT_SOURCES: &str = "src/**";
-const SKIPPED_FOLDERS: &[&str] = &["target", "node_modules", "Binaries", "Intermediates"];
+const SKIPPED_FOLDERS: &[&str] = &["target", "node_modules"];
 
 fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
@@ -155,7 +155,7 @@ mod tests {
         assert!(glob_match("src/**/*.cpp", "src/b.cpp"));
         assert!(glob_match("src/**/*.cpp", "src/x/y/b.cpp"));
         assert!(!glob_match("src/**/*.cpp", "src/x/b.c"));
-        assert!(glob_match("**/ImGui/**", "Source/Tools/UI/ImGui/Panel.cpp"));
+        assert!(glob_match("**/panels/**", "src/tools/ui/panels/Panel.cpp"));
         assert!(glob_match("src/win32_*.c", "src/win32_init.c"));
         assert!(!glob_match("src/win32_*.c", "src/x11_init.c"));
         assert!(glob_match("Source/*.cpp", "source/Main.CPP"));
@@ -163,9 +163,9 @@ mod tests {
 
     #[test]
     fn plain_paths_match_files_and_folders() {
-        assert!(path_matches("Source/Tools/UI/ImGui", "Source/Tools/UI/ImGui/Panel.cpp"));
-        assert!(!path_matches("Source/Tools/UI/ImGui", "Source/Tools/UI/ImGuiExtra/Panel.cpp"));
-        assert!(path_matches("StbImageImpl.cpp", "StbImageImpl.cpp"));
+        assert!(path_matches("src/tools/panels", "src/tools/panels/Panel.cpp"));
+        assert!(!path_matches("src/tools/panels", "src/tools/panelsextra/Panel.cpp"));
+        assert!(path_matches("ImageLoader.cpp", "ImageLoader.cpp"));
         assert!(path_matches("./src/a.c", "src/a.c"));
     }
 

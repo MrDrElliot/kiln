@@ -113,6 +113,7 @@ pub struct Plan<'a> {
     pub profile: &'a Profile,
     pub feature_defines: &'a [String],
     pub output_suffix: &'a str,
+    pub output_dir: &'a Path,
     pub generated: &'a BTreeMap<PathBuf, Generated>,
 }
 
@@ -158,8 +159,8 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
     out.push_str("cmake_minimum_required(VERSION 3.25)\n");
     out.push_str("set(CMAKE_POLICY_VERSION_MINIMUM 3.5)\n");
     let _ = writeln!(out, "project({project_name} LANGUAGES C CXX)");
-    out.push_str("set(CMAKE_RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}\")\n");
-    out.push_str("set(CMAKE_LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}\")\n");
+    let _ = writeln!(out, "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY {})", quote_path(plan.output_dir));
+    let _ = writeln!(out, "set(CMAKE_LIBRARY_OUTPUT_DIRECTORY {})", quote_path(plan.output_dir));
     out.push_str("set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n");
     out.push_str("set(BUILD_SHARED_LIBS OFF CACHE INTERNAL \"\")\n");
     let runtime = if shared { "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" } else { "MultiThreaded$<$<CONFIG:Debug>:Debug>" };
@@ -201,13 +202,20 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
     }
 
     let mut bases: BTreeMap<String, String> = BTreeMap::new();
+    let mut artifacts: Vec<String> = Vec::new();
     for unit in &units {
+        let name = unit.manifest.package.name.clone();
         let base = if unit.manifest.package.kind.is_library() {
-            emit_library(&mut out, plan, unit)?
+            let (base, compiled) = emit_library(&mut out, plan, unit)?;
+            if compiled {
+                artifacts.push(name.clone());
+            }
+            base
         } else {
+            artifacts.push(name.clone());
             emit_program(&mut out, plan, unit, shared)?
         };
-        bases.insert(unit.manifest.package.name.clone(), base);
+        bases.insert(name, base);
     }
 
     if plan.layouts.iter().zip(plan.active).any(|(layout, active)| *active && !layout.tests.is_empty()) {
@@ -220,6 +228,12 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
         let base = bases.get(member.name()).cloned().unwrap_or_else(|| member.name().to_owned());
         emit_tests(&mut out, plan, member.name(), &member.root, &member.manifest, &base, &links.test_links, layout, shared);
     }
+
+    let mut listed = String::new();
+    for name in &artifacts {
+        let _ = write!(listed, "{name}=$<TARGET_FILE:{name}>\\n");
+    }
+    let _ = writeln!(out, "\nfile(GENERATE OUTPUT \"${{CMAKE_BINARY_DIR}}/{}\" CONTENT \"{listed}\")", crate::postbuild::ARTIFACTS_FILE);
     Ok(out)
 }
 
@@ -395,7 +409,7 @@ fn generated_includes(unit: &Unit<'_>) -> String {
     text
 }
 
-fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<String> {
+fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<(String, bool)> {
     let manifest = unit.manifest;
     let build = &manifest.build;
     let name = &manifest.package.name;
@@ -409,7 +423,7 @@ fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<St
         emit_usage(out, name, "INTERFACE", unit);
         emit_links(out, name, unit.links, "INTERFACE");
         emit_export_macro(out, plan, name, unit, false);
-        return Ok(name.clone());
+        return Ok((name.clone(), false));
     }
     let binary = if manifest.package.kind == Kind::Shared && !plan.profile.monolithic { "SHARED" } else { "STATIC" };
     let listed: Vec<String> = sources.iter().map(|source| quote_path(source)).collect();
@@ -430,7 +444,7 @@ fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<St
             let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
         }
     }
-    Ok(name.clone())
+    Ok((name.clone(), true))
 }
 
 fn emit_output_name(out: &mut String, plan: &Plan<'_>, target: &str) {

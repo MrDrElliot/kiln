@@ -1,4 +1,4 @@
-use crate::manifest::{self, AnyManifest, FeatureDef, ForbidRule, Kind, Manifest, ProfileDef, WorkspaceManifest, MANIFEST_NAME};
+use crate::manifest::{self, AnyManifest, FeatureDef, ForbidRule, Kind, Manifest, PostBuildStep, ProfileDef, WorkspaceManifest, MANIFEST_NAME};
 use crate::resolve::canonical;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,8 @@ pub struct Project {
     pub profiles: BTreeMap<String, ProfileDef>,
     pub features: BTreeMap<String, FeatureDef>,
     pub forbid: Vec<ForbidRule>,
+    pub output_dir: Option<String>,
+    pub post_build: Vec<PostBuildStep>,
     default_run: Option<String>,
 }
 
@@ -68,6 +70,7 @@ impl Project {
         let compiler = manifest.build.compiler.clone();
         let profiles = manifest.profile.clone();
         let features = manifest.features.clone();
+        let output_dir = manifest.output.dir.clone();
         Project {
             root: root.clone(),
             is_workspace: false,
@@ -77,6 +80,8 @@ impl Project {
             profiles,
             features,
             forbid: Vec::new(),
+            output_dir,
+            post_build: Vec::new(),
             default_run: None,
         }
     }
@@ -105,6 +110,8 @@ impl Project {
             profiles: workspace.profile,
             features: workspace.features,
             forbid: workspace.workspace.forbid,
+            output_dir: workspace.output.dir,
+            post_build: workspace.post_build,
             default_run: workspace.workspace.default_run,
         })
     }

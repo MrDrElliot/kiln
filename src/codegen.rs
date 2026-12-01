@@ -90,7 +90,7 @@ fn describe(job: &Job<'_>, context: &GenerateContext<'_>, output: &Path, sources
     text
 }
 
-fn fingerprint(parts: &[String], files: &[PathBuf]) -> String {
+pub fn fingerprint(parts: &[String], files: &[PathBuf]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |bytes: &[u8]| {
         for byte in bytes {

@@ -1,6 +1,6 @@
 # kiln and LuminaBuildTool
 
-This maps what LuminaEngine's build tool does onto kiln, so the engine can move to kiln later. It was written against LuminaBuildTool as of December 2026 (about 21,000 lines of C#, 61 `.Build.cs` and `.Target.cs` files).
+These are migration notes for moving LuminaEngine onto kiln. kiln itself knows nothing about Lumina: everything below is expressed with kiln's general settings in Lumina's own `kiln.toml` files. It was written against LuminaBuildTool as of December 2026 (about 21,000 lines of C#, 61 `.Build.cs` and `.Target.cs` files).
 
 Status is **Done** (kiln has it and it is tested), **Partial** (kiln can express it with a workaround) or **Not yet**.
 
@@ -64,6 +64,7 @@ Status is **Done** (kiln has it and it is tested), **Partial** (kiln can express
 | `LaunchModuleName`, `ExtraModuleNames` | The program project and its dependencies; workspace builds include every member | Done |
 | `bEnforceModuleLayering`, `ForbidDependency` | `forbid = [{ project, dependency, reason }]` under `[workspace]`, checked through the whole graph | Done |
 | `GlobalDefinitions`, `GlobalCompilerOptions` | `defines` and `flags` on profiles, `defines` on features | Done |
+| Debug, Development and Shipping defaults per target type | `kiln profile add development --inherits release --debug-info --suffix -Development` | Done |
 | `GlobalLinkerOptions` | | Not yet |
 | `PreBuildTargetNames` | `[[generate]] tool = "..."`, the tool is built first | Done |
 | `RequiredTargetNames` | | Not yet |
@@ -78,7 +79,7 @@ Status is **Done** (kiln has it and it is tested), **Partial** (kiln can express
 | `CppStandard`, `VectorExtensions` | `std`, and `flags` such as `/arch:AVX2` and `-mavx2` | Partial |
 | `bHotPatchable`, `ForceInlineHint`, `Pgo` | Flags only | Not yet |
 | `bWarningsAsErrors`, `WarningLevel` | Flags only | Not yet |
-| `OutputDirectoryOverride` (`Binaries/Windows64`) | Output goes to `target/<profile>/` | Not yet |
+| `OutputDirectoryOverride` (`Binaries/Windows64`) | `[output] dir = "Binaries/Windows64"` or a profile's `output-dir` | Done |
 
 ## Tool modes
 
@@ -106,13 +107,12 @@ Lumina's Reflector differs in two ways that need work before a swap:
 ## What a swap still needs, in order
 
 1. A Reflector adapter, or a workspace-wide `[[generate]]` (see above).
-2. Post-build steps, for the `.modules` manifest with its BuildId and for symbol upload.
+2. A small program in the engine workspace that writes the `.modules` manifest with its BuildId, run as a workspace `[[post-build]]` step with `{artifact:<module>}` arguments. kiln has the step mechanism; the manifest format stays Lumina's own.
 3. Archive downloads for `External/` (Slang, the Vulkan SDK, .NET), the job `Setup` does today.
-4. An output directory setting, so binaries can stay in `Binaries/Windows64` where the engine, launcher and packaging expect them.
-5. A cross-compiler warning vocabulary, since `CompilerWarning.ShadowLocal` and friends are used in nearly every module.
-6. Global linker options, `RequiredTargetNames`, `BuildOrderDependencyModuleNames` and system include paths for kiln's own projects.
-7. Visual Studio solution generation with debugger settings, or a decision to rely on the IDEs' CMake support.
-8. Packaging, and the analysis modes.
+4. A cross-compiler warning vocabulary, since `CompilerWarning.ShadowLocal` and friends are used in nearly every module.
+5. Global linker options, `RequiredTargetNames`, `BuildOrderDependencyModuleNames` and system include paths for kiln's own projects.
+6. Visual Studio solution generation with debugger settings, or a decision to rely on the IDEs' CMake support.
+7. Packaging, and the analysis modes.
 
 ## Proven by a test workspace
 
