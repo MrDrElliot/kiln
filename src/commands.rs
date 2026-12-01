@@ -2,7 +2,8 @@ use crate::builder::{self, BuildOptions, Goal};
 use crate::cmake_gen;
 use crate::config;
 use crate::fetch;
-use crate::manifest::{self, DependencySpec, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::manifest::{self, DependencySpec, FeatureDefault, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::profile;
 use crate::project::Project;
 use crate::registry::{self, RegistryEntry, REGISTRY};
 use crate::resolve;
@@ -160,7 +161,7 @@ pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[St
     if let (Some(wanted), true, true) = (filter, planned.is_empty(), any_tests) {
         bail!("no test has `{wanted}` in its file name");
     }
-    let binary_dir = builder::build(&project, &selection, options, Goal::Tests)?;
+    let binary_dir = builder::build(&project, &selection, options, Goal::Tests)?.binary_dir;
 
     let mut failed = Vec::new();
     for (index, test) in &planned {
@@ -194,8 +195,8 @@ pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCo
     let project = Project::locate(cwd)?;
     let index = project.runnable(options.package.as_deref())?;
     let member = &project.members[index];
-    let binary_dir = builder::build(&project, &[index], options, Goal::Program)?;
-    let executable = builder::executable_path(&binary_dir, member);
+    let output = builder::build(&project, &[index], options, Goal::Program)?;
+    let executable = output.executable(member);
     let shown = executable.strip_prefix(&project.root).unwrap_or(&executable);
     ui::status("Running", &shown.display().to_string());
     let status = Command::new(&executable)
@@ -400,4 +401,56 @@ pub fn fmt(cwd: &Path, check: bool) -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+pub fn info(cwd: &Path, options: &BuildOptions) -> Result<()> {
+    let project = Project::locate(cwd)?;
+    let chosen = profile::resolve_profile(options.profile_name(), &project.profiles)?;
+    let features = profile::resolve_features(&project.features, &chosen.name, &options.features)?;
+    let heading = if project.is_workspace { "Workspace" } else { "Project" };
+    println!("{heading} {}", project.root.display());
+
+    println!("\nProjects:");
+    for member in &project.members {
+        let kind = match member.manifest.package.kind {
+            Kind::Bin => "program",
+            Kind::Lib => "static library",
+            Kind::Shared if chosen.monolithic => "shared library (static in this profile)",
+            Kind::Shared => "shared library",
+        };
+        let missing = resolve::missing_features(&member.manifest, &features.active);
+        let state = if missing.is_empty() { String::new() } else { format!(", skipped without feature {}", missing.join(", ")) };
+        println!("  {:<20} {kind}{state}", member.name());
+    }
+
+    println!("\nProfiles (pick with --profile <name>):");
+    for name in profile::profile_names(&project.profiles) {
+        let resolved = profile::resolve_profile(&name, &project.profiles)?;
+        let mut traits = vec![resolved.cmake_build_type().to_owned()];
+        if resolved.lto {
+            traits.push("lto".to_owned());
+        }
+        if resolved.monolithic {
+            traits.push("monolithic".to_owned());
+        }
+        let marker = if name == chosen.name { "*" } else { " " };
+        println!(" {marker}{:<19} {}", name, traits.join(", "));
+    }
+
+    if project.features.is_empty() {
+        println!("\nNo [features] defined.");
+        return Ok(());
+    }
+    println!("\nFeatures for profile `{}` (change with -F name, -F name=off):", chosen.name);
+    for (name, def) in &project.features {
+        let default = match &def.default {
+            FeatureDefault::Always(true) => "on by default".to_owned(),
+            FeatureDefault::Always(false) => "off by default".to_owned(),
+            FeatureDefault::InProfiles(profiles) => format!("on by default in {}", profiles.join(", ")),
+        };
+        let state = if features.active.contains(name) { "on " } else { "off" };
+        let description = def.description.as_deref().map(|text| format!(", {text}")).unwrap_or_default();
+        println!("  {state} {name:<18} {default}{description}");
+    }
+    Ok(())
 }

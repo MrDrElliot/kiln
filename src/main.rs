@@ -1,14 +1,17 @@
 mod builder;
 mod cmake_gen;
+mod codegen;
 mod commands;
 mod config;
 mod fetch;
 mod manifest;
 mod msvc;
+mod profile;
 mod project;
 mod registry;
 mod resolve;
 mod scaffold;
+mod sources;
 mod toolchain;
 mod ui;
 
@@ -80,6 +83,11 @@ enum Command {
         #[command(subcommand)]
         action: commands::ToolchainAction,
     },
+    #[command(about = "Show the projects, profiles and features of this project or workspace")]
+    Info {
+        #[command(flatten)]
+        options: BuildOptions,
+    },
 }
 
 fn main() -> ExitCode {
@@ -107,6 +115,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::List => commands::list(),
         Command::Update { name } => commands::update(&cwd, name.as_deref())?,
         Command::Toolchain { action } => commands::toolchain(&action)?,
+        Command::Info { options } => commands::info(&cwd, &options)?,
     }
     Ok(ExitCode::SUCCESS)
 }

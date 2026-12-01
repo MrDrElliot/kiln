@@ -1,8 +1,10 @@
-use crate::manifest::{self, AnyManifest, Kind, Manifest, WorkspaceManifest, MANIFEST_NAME};
+use crate::manifest::{self, AnyManifest, FeatureDef, ForbidRule, Kind, Manifest, ProfileDef, WorkspaceManifest, MANIFEST_NAME};
 use crate::resolve::canonical;
 use anyhow::{bail, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Member {
     pub root: PathBuf,
     pub manifest: Manifest,
@@ -14,12 +16,16 @@ impl Member {
     }
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     pub is_workspace: bool,
     pub members: Vec<Member>,
     pub current: Option<usize>,
     pub compiler: Option<String>,
+    pub profiles: BTreeMap<String, ProfileDef>,
+    pub features: BTreeMap<String, FeatureDef>,
+    pub forbid: Vec<ForbidRule>,
     default_run: Option<String>,
 }
 
@@ -60,12 +66,17 @@ impl Project {
 
     fn single(root: PathBuf, manifest: Manifest) -> Self {
         let compiler = manifest.build.compiler.clone();
+        let profiles = manifest.profile.clone();
+        let features = manifest.features.clone();
         Project {
             root: root.clone(),
             is_workspace: false,
             members: vec![Member { root, manifest }],
             current: Some(0),
             compiler,
+            profiles,
+            features,
+            forbid: Vec::new(),
             default_run: None,
         }
     }
@@ -91,8 +102,34 @@ impl Project {
             members,
             current: None,
             compiler: workspace.build.compiler,
+            profiles: workspace.profile,
+            features: workspace.features,
+            forbid: workspace.workspace.forbid,
             default_run: workspace.workspace.default_run,
         })
+    }
+
+    pub fn check_feature_names(&self, manifest: &Manifest) -> Result<()> {
+        for name in manifest.build.feature_names() {
+            if !self.features.contains_key(name) {
+                let known: Vec<&str> = self.features.keys().map(String::as_str).collect();
+                bail!(
+                    "[build.when] or [build.without] in `{}` names the feature `{name}`, which is not in [features] ({})",
+                    manifest.package.name,
+                    if known.is_empty() { "none are defined".to_owned() } else { known.join(", ") }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn configured(&self, features: &BTreeSet<String>) -> Result<Project> {
+        let mut project = self.clone();
+        for member in &mut project.members {
+            self.check_feature_names(&member.manifest)?;
+            member.manifest.build.apply_features(features);
+        }
+        Ok(project)
     }
 
     fn member_names(&self) -> String {
@@ -116,9 +153,6 @@ impl Project {
         })
     }
 
-    pub fn covers_everything(&self, selection: &[usize]) -> bool {
-        selection.len() == self.members.len()
-    }
 
     pub fn current_member(&self) -> Result<&Member> {
         match self.current {

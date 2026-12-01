@@ -1,11 +1,15 @@
 use crate::manifest::{Kind, Lang, Manifest, Package};
+use crate::profile::Profile;
 use crate::project::Project;
-use crate::resolve::Graph;
+use crate::resolve::{Graph, Link};
+use crate::sources;
+use anyhow::{bail, Result};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx"];
+const DEFAULT_UNITY_BATCH: u32 = 16;
 
 const MINGW_AVX_WORKAROUND: &str = r#"
 # MinGW GCC only aligns the stack to 16 bytes, so aligned AVX stores to the stack crash at random.
@@ -28,36 +32,6 @@ if(NOT KILN_HAS_REFLECTION)
 endif()
 "#;
 
-fn is_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
-}
-
-fn collect_sources(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_sources(&path, found);
-        } else if is_source(&path) {
-            found.push(path);
-        }
-    }
-}
-
-pub fn has_sources(dir: &Path) -> bool {
-    let mut found = Vec::new();
-    collect_sources(dir, &mut found);
-    !found.is_empty()
-}
-
-fn main_source(src: &Path) -> Option<PathBuf> {
-    SOURCE_EXTENSIONS.iter().map(|extension| src.join(format!("main.{extension}"))).find(|path| path.is_file())
-}
-
 pub struct TestLayout {
     pub tests: Vec<PathBuf>,
     pub helpers: Vec<PathBuf>,
@@ -70,8 +44,8 @@ pub fn test_layout(root: &Path) -> TestLayout {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                collect_sources(&path, &mut helpers);
-            } else if is_source(&path) {
+                helpers.extend(sources::files_under(&path).into_iter().filter(|file| sources::is_source(file)));
+            } else if sources::is_source(&path) {
                 tests.push(path);
             }
         }
@@ -85,13 +59,25 @@ pub fn test_name(path: &Path) -> String {
     path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+pub fn test_output_name(member: &str, test: &Path) -> String {
+    format!("{member}.{}", test_name(test))
+}
+
+pub fn tests_target(member: &str) -> String {
+    format!("kiln_tests_{}", identifier(member))
+}
+
 pub fn quote(text: &str) -> String {
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
     format!("\"{escaped}\"")
 }
 
 pub fn quote_path(path: &Path) -> String {
-    quote(&path.to_string_lossy().replace('\\', "/"))
+    quote(&forward(path))
+}
+
+fn forward(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn identifier(name: &str) -> String {
@@ -102,6 +88,10 @@ fn join_quoted(items: &[String]) -> String {
     items.iter().map(|item| quote(item)).collect::<Vec<_>>().join(" ")
 }
 
+fn join_paths(root: &Path, items: &[String]) -> String {
+    items.iter().map(|item| quote_path(&root.join(item))).collect::<Vec<_>>().join(" ")
+}
+
 fn std_feature(package: &Package) -> String {
     match package.lang {
         Lang::Cpp => format!("cxx_std_{}", package.standard()),
@@ -109,30 +99,82 @@ fn std_feature(package: &Package) -> String {
     }
 }
 
-pub fn tests_target(member: &str) -> String {
-    format!("kiln_tests_{}", identifier(member))
+#[derive(Debug, Default, Clone)]
+pub struct Generated {
+    pub include_dirs: Vec<PathBuf>,
+    pub sources: Vec<PathBuf>,
 }
 
-pub fn generate(project: &Project, graph: &Graph, layouts: &[TestLayout]) -> String {
+pub struct Plan<'a> {
+    pub project: &'a Project,
+    pub graph: &'a Graph,
+    pub active: &'a [bool],
+    pub layouts: &'a [TestLayout],
+    pub profile: &'a Profile,
+    pub feature_defines: &'a [String],
+    pub output_suffix: &'a str,
+    pub generated: &'a BTreeMap<PathBuf, Generated>,
+}
+
+struct Unit<'a> {
+    root: &'a Path,
+    manifest: &'a Manifest,
+    links: &'a [Link],
+    generated: Option<&'a Generated>,
+}
+
+impl Plan<'_> {
+    fn units(&self) -> Vec<Unit<'_>> {
+        let mut units: Vec<Unit<'_>> = self
+            .graph
+            .local_libs
+            .iter()
+            .map(|lib| Unit { root: &lib.root, manifest: &lib.manifest, links: &lib.links, generated: self.generated.get(&lib.root) })
+            .collect();
+        for ((member, links), active) in self.project.members.iter().zip(&self.graph.members).zip(self.active) {
+            if *active && !member.manifest.package.kind.is_library() {
+                units.push(Unit { root: &member.root, manifest: &member.manifest, links: &links.links, generated: self.generated.get(&member.root) });
+            }
+        }
+        units
+    }
+
+    pub fn uses_shared_libraries(&self) -> bool {
+        !self.profile.monolithic && self.units().iter().any(|unit| unit.manifest.package.kind == Kind::Shared)
+    }
+
+    fn unity_for(&self, manifest: &Manifest) -> Option<u32> {
+        let enabled = self.profile.unity.unwrap_or(manifest.build.unity.unwrap_or(false));
+        enabled.then(|| manifest.build.unity_batch.unwrap_or(DEFAULT_UNITY_BATCH))
+    }
+}
+
+pub fn generate(plan: &Plan<'_>) -> Result<String> {
     let mut out = String::new();
+    let project = plan.project;
+    let shared = plan.uses_shared_libraries();
     let project_name = if project.is_workspace { "kiln_workspace" } else { project.members[0].name() };
     out.push_str("# Generated by kiln from kiln.toml. Changes here are overwritten on the next build.\n");
     out.push_str("cmake_minimum_required(VERSION 3.25)\n");
     out.push_str("set(CMAKE_POLICY_VERSION_MINIMUM 3.5)\n");
     let _ = writeln!(out, "project({project_name} LANGUAGES C CXX)");
     out.push_str("set(CMAKE_RUNTIME_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}\")\n");
+    out.push_str("set(CMAKE_LIBRARY_OUTPUT_DIRECTORY \"${CMAKE_BINARY_DIR}\")\n");
     out.push_str("set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n");
     out.push_str("set(BUILD_SHARED_LIBS OFF CACHE INTERNAL \"\")\n");
-    out.push_str("set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>\" CACHE INTERNAL \"\")\n");
+    let runtime = if shared { "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" } else { "MultiThreaded$<$<CONFIG:Debug>:Debug>" };
+    let _ = writeln!(out, "set(CMAKE_MSVC_RUNTIME_LIBRARY \"{runtime}\" CACHE INTERNAL \"\")");
     out.push_str("set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)\n");
+    if shared {
+        out.push_str("set(CMAKE_POSITION_INDEPENDENT_CODE ON)\nset(CMAKE_BUILD_RPATH_USE_ORIGIN ON)\n");
+    }
     out.push_str(MINGW_AVX_WORKAROUND);
-    let uses_reflection = project.members.iter().any(|member| member.manifest.package.reflection)
-        || graph.local_libs.iter().any(|lib| lib.manifest.package.reflection);
-    if uses_reflection {
+    let units = plan.units();
+    if units.iter().any(|unit| unit.manifest.package.reflection) {
         out.push_str(REFLECTION_CHECK);
     }
 
-    for dep in &graph.externals {
+    for dep in &plan.graph.externals {
         out.push('\n');
         for (key, value) in &dep.options {
             let _ = writeln!(out, "set({key} {} CACHE INTERNAL \"\")", quote(value));
@@ -145,57 +187,262 @@ pub fn generate(project: &Project, graph: &Graph, layouts: &[TestLayout]) -> Str
         );
     }
 
-    for lib in &graph.local_libs {
-        emit_library(&mut out, &lib.root, &lib.manifest, &lib.links);
+    out.push('\n');
+    let mut global_defines: Vec<String> = plan.profile.defines.clone();
+    global_defines.extend(plan.feature_defines.iter().cloned());
+    if !global_defines.is_empty() {
+        let _ = writeln!(out, "add_compile_definitions({})", join_quoted(&global_defines));
     }
-    let bases: Vec<String> = project
-        .members
-        .iter()
-        .zip(&graph.members)
-        .map(|(member, links)| match member.manifest.package.kind {
-            Kind::Lib => member.name().to_owned(),
-            Kind::Bin => emit_program(&mut out, &member.root, &member.manifest, &links.links),
-        })
-        .collect();
+    if !plan.profile.flags.is_empty() {
+        let _ = writeln!(out, "add_compile_options({})", join_quoted(&plan.profile.flags));
+    }
+    if plan.profile.lto {
+        out.push_str("set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)\n");
+    }
 
-    if layouts.iter().any(|layout| !layout.tests.is_empty()) {
+    let mut bases: BTreeMap<String, String> = BTreeMap::new();
+    for unit in &units {
+        let base = if unit.manifest.package.kind.is_library() {
+            emit_library(&mut out, plan, unit)?
+        } else {
+            emit_program(&mut out, plan, unit, shared)?
+        };
+        bases.insert(unit.manifest.package.name.clone(), base);
+    }
+
+    if plan.layouts.iter().zip(plan.active).any(|(layout, active)| *active && !layout.tests.is_empty()) {
         out.push_str("\nadd_custom_target(kiln_tests)\n");
     }
-    for (((member, links), base), layout) in project.members.iter().zip(&graph.members).zip(&bases).zip(layouts) {
-        emit_tests(&mut out, &member.root, &member.manifest, base, &links.test_links, layout);
+    for (((member, links), layout), active) in project.members.iter().zip(&plan.graph.members).zip(plan.layouts).zip(plan.active) {
+        if !active || layout.tests.is_empty() {
+            continue;
+        }
+        let base = bases.get(member.name()).cloned().unwrap_or_else(|| member.name().to_owned());
+        emit_tests(&mut out, plan, member.name(), &member.root, &member.manifest, &base, &links.test_links, layout, shared);
     }
-    out
+    Ok(out)
 }
 
-fn emit_glob(out: &mut String, variable: &str, src: &Path) {
-    let patterns: Vec<String> =
-        SOURCE_EXTENSIONS.iter().map(|extension| quote_path(&src.join(format!("*.{extension}")))).collect();
-    let _ = writeln!(out, "file(GLOB_RECURSE {variable} CONFIGURE_DEPENDS {})", patterns.join(" "));
+fn unit_sources(unit: &Unit<'_>) -> Result<Vec<PathBuf>> {
+    let mut selected = sources::select(unit.root, &unit.manifest.build)?;
+    if let Some(generated) = unit.generated {
+        selected.extend(generated.sources.iter().cloned());
+    }
+    Ok(selected)
 }
 
-fn emit_compile_settings(out: &mut String, target: &str, root: &Path, manifest: &Manifest) {
+fn emit_links(out: &mut String, target: &str, links: &[Link], public_scope: &str) {
+    let public: Vec<&str> = links.iter().filter(|link| !link.private).map(|link| link.target.as_str()).collect();
+    let private: Vec<&str> = links.iter().filter(|link| link.private).map(|link| link.target.as_str()).collect();
+    if !public.is_empty() {
+        let _ = writeln!(out, "target_link_libraries({target} {public_scope} {})", public.join(" "));
+    }
+    if !private.is_empty() {
+        let scope = if public_scope == "INTERFACE" { "INTERFACE" } else { "PRIVATE" };
+        let _ = writeln!(out, "target_link_libraries({target} {scope} {})", private.join(" "));
+    }
+}
+
+fn emit_usage(out: &mut String, target: &str, scope: &str, unit: &Unit<'_>) {
+    let manifest = unit.manifest;
     let build = &manifest.build;
+    let _ = writeln!(out, "target_compile_features({target} {scope} {})", std_feature(&manifest.package));
+    if manifest.package.reflection {
+        let _ = writeln!(out, "target_compile_options({target} {scope} \"$<$<COMPILE_LANGUAGE:CXX>:-freflection>\")");
+    }
+    if !build.public_defines.is_empty() {
+        let _ = writeln!(out, "target_compile_definitions({target} {scope} {})", join_quoted(&build.public_defines));
+    }
+    for lib in &build.libs {
+        let found = |candidates: &[String]| -> Option<PathBuf> {
+            build.lib_dirs.iter().flat_map(|dir| candidates.iter().map(move |file| unit.root.join(dir).join(file))).find(|path| path.is_file())
+        };
+        let msvc_file = found(&[format!("{lib}.lib")]);
+        let gnu_file = found(&[format!("lib{lib}.dll.a"), format!("lib{lib}.a"), format!("{lib}.lib")]);
+        if msvc_file.is_none() && gnu_file.is_none() {
+            let _ = writeln!(out, "target_link_libraries({target} {scope} {})", quote(lib));
+            continue;
+        }
+        let pick = |file: &Option<PathBuf>| file.as_deref().map(quote_path).unwrap_or_else(|| quote(lib));
+        let _ = writeln!(
+            out,
+            "if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL \"MSVC\")\n  target_link_libraries({target} {scope} {})\nelse()\n  target_link_libraries({target} {scope} {})\nendif()",
+            pick(&msvc_file),
+            pick(&gnu_file)
+        );
+    }
+    if !build.lib_dirs.is_empty() {
+        let _ = writeln!(out, "target_link_directories({target} {scope} {})", join_paths(unit.root, &build.lib_dirs));
+    }
+    if !build.delay_load.is_empty() {
+        let options: Vec<String> = build.delay_load.iter().map(|dll| quote(&format!("/DELAYLOAD:{dll}"))).collect();
+        let _ = writeln!(
+            out,
+            "if(MSVC)\n  target_link_options({target} {scope} {})\n  target_link_libraries({target} {scope} delayimp)\nendif()",
+            options.join(" ")
+        );
+    }
+}
+
+fn emit_compile_settings(out: &mut String, plan: &Plan<'_>, target: &str, unit: &Unit<'_>, sources: &[PathBuf]) -> Result<()> {
+    let manifest = unit.manifest;
+    let build = &manifest.build;
+    let root = unit.root;
     let _ = writeln!(out, "set_target_properties({target} PROPERTIES CXX_EXTENSIONS OFF C_EXTENSIONS OFF)");
+    if build.warnings() {
+        let _ = writeln!(
+            out,
+            "if(MSVC)\n  target_compile_options({target} PRIVATE /W4)\nelse()\n  target_compile_options({target} PRIVATE -Wall -Wextra)\nendif()"
+        );
+    }
+    if !build.defines.is_empty() {
+        let _ = writeln!(out, "target_compile_definitions({target} PRIVATE {})", join_quoted(&build.defines));
+    }
+    if !build.flags.is_empty() {
+        let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&build.flags));
+    }
     if let Some(pch) = &build.pch {
-        let header = root.join(pch).to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+        let header = forward(&root.join(pch)).replace('"', "\\\"");
         let entry = match manifest.package.lang {
             Lang::Cpp => format!("\"$<$<COMPILE_LANGUAGE:CXX>:{header}>\""),
             Lang::C => format!("\"{header}\""),
         };
         let _ = writeln!(out, "target_precompile_headers({target} PRIVATE {entry})");
     }
-    if build.warnings {
+    for header in &build.force_include {
+        let path = forward(&root.join(header));
         let _ = writeln!(
             out,
-            "if(MSVC)\n  target_compile_options({target} PRIVATE /W4)\nelse()\n  target_compile_options({target} PRIVATE -Wall -Wextra)\nendif()"
+            "if(MSVC)\n  target_compile_options({target} PRIVATE {})\nelse()\n  target_compile_options({target} PRIVATE {})\nendif()",
+            quote(&format!("/FI{path}")),
+            quote(&format!("SHELL:-include \"{path}\""))
         );
     }
-    if !build.flags.is_empty() {
-        let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&build.flags));
+    if build.rtti == Some(false) {
+        let _ = writeln!(
+            out,
+            "if(MSVC)\n  target_compile_options({target} PRIVATE \"$<$<COMPILE_LANGUAGE:CXX>:/GR->\")\nelse()\n  target_compile_options({target} PRIVATE \"$<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>\")\nendif()"
+        );
+    }
+    if build.exceptions == Some(false) {
+        let _ = writeln!(
+            out,
+            "if(MSVC)\n  target_compile_options({target} PRIVATE \"$<$<COMPILE_LANGUAGE:CXX>:/EHs-c->\")\n  target_compile_definitions({target} PRIVATE _HAS_EXCEPTIONS=0)\nelse()\n  target_compile_options({target} PRIVATE \"$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>\")\nendif()"
+        );
+    }
+    if let Some(batch) = plan.unity_for(manifest) {
+        let _ = writeln!(out, "set_target_properties({target} PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE {batch})");
+    }
+    for (key, settings) in &build.files {
+        let matched: Vec<&PathBuf> =
+            sources.iter().filter(|source| sources::file_key_matches(key, &sources::relative(root, source))).collect();
+        if matched.is_empty() {
+            continue;
+        }
+        for source in matched {
+            let mut properties = String::new();
+            if !settings.flags.is_empty() {
+                let _ = write!(properties, " COMPILE_OPTIONS {}", quote(&settings.flags.join(";")));
+            }
+            if settings.unity == Some(false) {
+                properties.push_str(" SKIP_UNITY_BUILD_INCLUSION ON");
+            }
+            if !properties.is_empty() {
+                let _ = writeln!(out, "set_source_files_properties({} PROPERTIES{properties})", quote_path(source));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_file_keys(unit: &Unit<'_>, sources: &[PathBuf]) -> Result<()> {
+    for key in unit.manifest.build.files.keys() {
+        if !sources.iter().any(|source| sources::file_key_matches(key, &sources::relative(unit.root, source))) {
+            bail!("[build.files.\"{key}\"] in `{}` matches none of its source files", unit.manifest.package.name);
+        }
+    }
+    Ok(())
+}
+
+fn emit_export_macro(out: &mut String, plan: &Plan<'_>, target: &str, unit: &Unit<'_>, compiled: bool) {
+    let manifest = unit.manifest;
+    let Some(name) = manifest.build.export_macro_name(&manifest.package) else {
+        return;
+    };
+    if compiled && manifest.package.kind == Kind::Shared && !plan.profile.monolithic {
+        let _ = writeln!(
+            out,
+            "if(WIN32)\n  target_compile_definitions({target} PRIVATE {} INTERFACE {})\nelse()\n  target_compile_definitions({target} PUBLIC {})\n  set_target_properties({target} PROPERTIES CXX_VISIBILITY_PRESET hidden C_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)\nendif()",
+            quote(&format!("{name}=__declspec(dllexport)")),
+            quote(&format!("{name}=__declspec(dllimport)")),
+            quote(&format!("{name}=__attribute__((visibility(\"default\")))"))
+        );
+    } else {
+        let scope = if compiled { "PUBLIC" } else { "INTERFACE" };
+        let _ = writeln!(out, "target_compile_definitions({target} {scope} {})", quote(&format!("{name}=")));
     }
 }
 
-fn emit_static_link(out: &mut String, target: &str, lang: Lang) {
+fn generated_includes(unit: &Unit<'_>) -> String {
+    let Some(generated) = unit.generated else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for dir in &generated.include_dirs {
+        text.push(' ');
+        text.push_str(&quote_path(dir));
+    }
+    text
+}
+
+fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<String> {
+    let manifest = unit.manifest;
+    let build = &manifest.build;
+    let name = &manifest.package.name;
+    let sources = unit_sources(unit)?;
+    check_file_keys(unit, &sources)?;
+    let public_includes = format!("{}{}", join_paths(unit.root, &build.include_dirs()), generated_includes(unit));
+    out.push('\n');
+    if sources.is_empty() {
+        let _ = writeln!(out, "add_library({name} INTERFACE)");
+        let _ = writeln!(out, "target_include_directories({name} INTERFACE {public_includes})");
+        emit_usage(out, name, "INTERFACE", unit);
+        emit_links(out, name, unit.links, "INTERFACE");
+        emit_export_macro(out, plan, name, unit, false);
+        return Ok(name.clone());
+    }
+    let binary = if manifest.package.kind == Kind::Shared && !plan.profile.monolithic { "SHARED" } else { "STATIC" };
+    let listed: Vec<String> = sources.iter().map(|source| quote_path(source)).collect();
+    let _ = writeln!(out, "add_library({name} {binary} {})", listed.join(" "));
+    let _ = writeln!(
+        out,
+        "target_include_directories({name} PUBLIC {public_includes} PRIVATE {})",
+        join_paths(unit.root, &build.private_include_dirs())
+    );
+    emit_usage(out, name, "PUBLIC", unit);
+    emit_links(out, name, unit.links, "PUBLIC");
+    emit_export_macro(out, plan, name, unit, true);
+    emit_compile_settings(out, plan, name, unit, &sources)?;
+    if binary == "SHARED" {
+        emit_output_name(out, plan, name);
+        let _ = writeln!(out, "if(WIN32)\n  set_target_properties({name} PROPERTIES PREFIX \"\")\nendif()");
+        if !build.link_flags.is_empty() {
+            let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
+        }
+    }
+    Ok(name.clone())
+}
+
+fn emit_output_name(out: &mut String, plan: &Plan<'_>, target: &str) {
+    if !plan.output_suffix.is_empty() {
+        let _ = writeln!(out, "set_target_properties({target} PROPERTIES OUTPUT_NAME {})", quote(&format!("{target}{}", plan.output_suffix)));
+    }
+}
+
+fn emit_static_link(out: &mut String, target: &str, lang: Lang, shared: bool) {
+    if shared {
+        return;
+    }
     let _ = writeln!(out, "if(MINGW)\n  target_link_options({target} PRIVATE -static)");
     if lang == Lang::Cpp {
         let _ = writeln!(
@@ -206,109 +453,97 @@ fn emit_static_link(out: &mut String, target: &str, lang: Lang) {
     out.push_str("endif()\n");
 }
 
-fn emit_usage(out: &mut String, target: &str, scope: &str, manifest: &Manifest, links: &[String]) {
-    let _ = writeln!(out, "target_compile_features({target} {scope} {})", std_feature(&manifest.package));
-    if manifest.package.reflection {
-        let _ = writeln!(out, "target_compile_options({target} {scope} \"$<$<COMPILE_LANGUAGE:CXX>:-freflection>\")");
-    }
-    if !links.is_empty() {
-        let _ = writeln!(out, "target_link_libraries({target} {scope} {})", links.join(" "));
-    }
-    if !manifest.build.libs.is_empty() {
-        let _ = writeln!(out, "target_link_libraries({target} {scope} {})", join_quoted(&manifest.build.libs));
+fn emit_stdcxx_exp(out: &mut String, target: &str, lang: Lang) {
+    if lang == Lang::Cpp {
+        let _ = writeln!(
+            out,
+            "if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 14)\n  target_link_libraries({target} PRIVATE stdc++exp)\nendif()"
+        );
     }
 }
 
-fn emit_library(out: &mut String, root: &Path, manifest: &Manifest, links: &[String]) {
-    let name = &manifest.package.name;
-    let src = root.join("src");
-    let include = root.join("include");
-    let defines = &manifest.build.defines;
-    out.push('\n');
-    if has_sources(&src) {
-        let sources = format!("KILN_SOURCES_{}", identifier(name));
-        emit_glob(out, &sources, &src);
-        let _ = writeln!(out, "add_library({name} STATIC ${{{sources}}})");
-        let _ = writeln!(out, "target_include_directories({name} PUBLIC {} PRIVATE {})", quote_path(&include), quote_path(&src));
-        emit_usage(out, name, "PUBLIC", manifest, links);
-        if !defines.is_empty() {
-            let _ = writeln!(out, "target_compile_definitions({name} PRIVATE {})", join_quoted(defines));
-        }
-        emit_compile_settings(out, name, root, manifest);
-    } else {
-        let _ = writeln!(out, "add_library({name} INTERFACE)");
-        let _ = writeln!(out, "target_include_directories({name} INTERFACE {})", quote_path(&include));
-        emit_usage(out, name, "INTERFACE", manifest, links);
-        if !defines.is_empty() {
-            let _ = writeln!(out, "target_compile_definitions({name} INTERFACE {})", join_quoted(defines));
-        }
-    }
-}
-
-fn emit_program(out: &mut String, root: &Path, manifest: &Manifest, links: &[String]) -> String {
+fn emit_program(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>, shared: bool) -> Result<String> {
+    let manifest = unit.manifest;
+    let build = &manifest.build;
     let name = &manifest.package.name;
     let ident = identifier(name);
     let usage = format!("kiln_{ident}_usage");
     let core = format!("kiln_{ident}_core");
-    let sources = format!("KILN_SOURCES_{ident}");
-    let src = root.join("src");
-    let main = main_source(&src);
-    let mut all_sources = Vec::new();
-    collect_sources(&src, &mut all_sources);
-    let has_core = main.is_some() && all_sources.len() > 1;
+    let sources = unit_sources(unit)?;
+    check_file_keys(unit, &sources)?;
+    if sources.is_empty() {
+        bail!("`{name}` is a program but has no source files, add some under src/ or set `sources` in [build]");
+    }
+    let mains: Vec<&PathBuf> = sources
+        .iter()
+        .filter(|source| source.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("main")))
+        .collect();
+    let main = (mains.len() == 1).then(|| mains[0].clone());
+    let others: Vec<&PathBuf> = sources.iter().filter(|source| Some(*source) != main.as_ref()).collect();
+    let has_core = main.is_some() && !others.is_empty();
 
     out.push('\n');
     let _ = writeln!(out, "add_library({usage} INTERFACE)");
-    let _ = writeln!(out, "target_include_directories({usage} INTERFACE {} {})", quote_path(&src), quote_path(&root.join("include")));
-    emit_usage(out, &usage, "INTERFACE", manifest, links);
-    if !manifest.build.defines.is_empty() {
-        let _ = writeln!(out, "target_compile_definitions({usage} INTERFACE {})", join_quoted(&manifest.build.defines));
-    }
+    let includes = format!(
+        "{} {}{}",
+        join_paths(unit.root, &build.include_dirs()),
+        join_paths(unit.root, &build.private_include_dirs()),
+        generated_includes(unit)
+    );
+    let _ = writeln!(out, "target_include_directories({usage} INTERFACE {includes})");
+    emit_usage(out, &usage, "INTERFACE", unit);
+    emit_links(out, &usage, unit.links, "INTERFACE");
 
-    emit_glob(out, &sources, &src);
-    match main.as_deref() {
+    match &main {
         Some(main) if has_core => {
-            let _ = writeln!(out, "list(REMOVE_ITEM {sources} {})", quote_path(main));
-            let _ = writeln!(out, "add_library({core} OBJECT ${{{sources}}})");
+            let listed: Vec<String> = others.iter().map(|source| quote_path(source)).collect();
+            let _ = writeln!(out, "add_library({core} OBJECT {})", listed.join(" "));
             let _ = writeln!(out, "target_link_libraries({core} PUBLIC {usage})");
-            emit_compile_settings(out, &core, root, manifest);
+            emit_compile_settings(out, plan, &core, unit, &sources)?;
             let _ = writeln!(out, "add_executable({name} {})", quote_path(main));
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {core})");
         }
         _ => {
-            let _ = writeln!(out, "add_executable({name} ${{{sources}}})");
+            let listed: Vec<String> = sources.iter().map(|source| quote_path(source)).collect();
+            let _ = writeln!(out, "add_executable({name} {})", listed.join(" "));
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {usage})");
         }
     }
-    emit_compile_settings(out, name, root, manifest);
-    emit_static_link(out, name, manifest.package.lang);
-    if has_core {
-        core
-    } else {
-        usage
+    emit_compile_settings(out, plan, name, unit, &sources)?;
+    emit_output_name(out, plan, name);
+    if !build.link_flags.is_empty() {
+        let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
     }
+    emit_static_link(out, name, manifest.package.lang, shared);
+    if shared {
+        emit_stdcxx_exp(out, name, manifest.package.lang);
+    }
+    Ok(if has_core { core } else { usage })
 }
 
-fn emit_tests(out: &mut String, root: &Path, manifest: &Manifest, base: &str, test_links: &[String], layout: &TestLayout) {
-    if layout.tests.is_empty() {
-        return;
-    }
+#[allow(clippy::too_many_arguments)]
+fn emit_tests(
+    out: &mut String,
+    plan: &Plan<'_>,
+    member: &str,
+    root: &Path,
+    manifest: &Manifest,
+    base: &str,
+    test_links: &[Link],
+    layout: &TestLayout,
+    shared: bool,
+) {
     let helpers: Vec<String> = layout.helpers.iter().map(|helper| quote_path(helper)).collect();
-    let member = identifier(&manifest.package.name);
-    let group = tests_target(&manifest.package.name);
+    let group = tests_target(member);
     let _ = writeln!(out, "\nadd_custom_target({group})\nadd_dependencies(kiln_tests {group})");
+    let unit = Unit { root, manifest, links: test_links, generated: None };
     for test in &layout.tests {
-        let stem = test_name(test);
-        let target = format!("kiln_test_{member}_{}", identifier(&stem));
-        let mut sources = vec![quote_path(test)];
-        sources.extend(helpers.iter().cloned());
+        let target = format!("kiln_test_{}_{}", identifier(member), identifier(&test_name(test)));
+        let mut listed = vec![quote_path(test)];
+        listed.extend(helpers.iter().cloned());
         out.push('\n');
-        let _ = writeln!(out, "add_executable({target} EXCLUDE_FROM_ALL {})", sources.join(" "));
-        let _ = writeln!(
-            out,
-            "set_target_properties({target} PROPERTIES OUTPUT_NAME {} RUNTIME_OUTPUT_DIRECTORY \"${{CMAKE_BINARY_DIR}}/tests/{member}\")",
-            quote(&stem)
-        );
+        let _ = writeln!(out, "add_executable({target} EXCLUDE_FROM_ALL {})", listed.join(" "));
+        let _ = writeln!(out, "set_target_properties({target} PROPERTIES OUTPUT_NAME {})", quote(&test_output_name(member, test)));
         let _ = writeln!(
             out,
             "target_include_directories({target} PRIVATE {} {})",
@@ -316,10 +551,13 @@ fn emit_tests(out: &mut String, root: &Path, manifest: &Manifest, base: &str, te
             quote_path(&root.join("tests"))
         );
         let mut links = vec![base.to_owned()];
-        links.extend(test_links.iter().cloned());
+        links.extend(test_links.iter().map(|link| link.target.clone()));
         let _ = writeln!(out, "target_link_libraries({target} PRIVATE {})", links.join(" "));
-        emit_compile_settings(out, &target, root, manifest);
-        emit_static_link(out, &target, manifest.package.lang);
+        let _ = emit_compile_settings(out, plan, &target, &unit, &[]);
+        emit_static_link(out, &target, manifest.package.lang, shared);
+        if shared {
+            emit_stdcxx_exp(out, &target, manifest.package.lang);
+        }
         let _ = writeln!(out, "add_dependencies({group} {target})");
     }
 }

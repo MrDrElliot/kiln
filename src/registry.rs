@@ -169,6 +169,17 @@ pub const REGISTRY: &[RegistryEntry] = &[
         targets: &["Catch2::Catch2WithMain"],
         options: &[("CATCH_INSTALL_DOCS", "OFF"), ("CATCH_INSTALL_EXTRAS", "OFF")],
     },
+    RegistryEntry {
+        name: "googletest",
+        description: "GoogleTest and GoogleMock, gtest_main is included (goes in [dev-dependencies])",
+        git: "https://github.com/google/googletest",
+        tag_prefix: "v",
+        major: None,
+        dev: true,
+        subdir: None,
+        targets: &["GTest::gtest_main", "GTest::gmock"],
+        options: &[("INSTALL_GTEST", "OFF")],
+    },
 ];
 
 pub fn find(name: &str) -> Option<&'static RegistryEntry> {

@@ -1,9 +1,9 @@
 use crate::fetch::{self, GitRef};
-use crate::manifest::{self, DependencySpec, Kind, Manifest, Source, MANIFEST_NAME};
+use crate::manifest::{self, DependencySpec, ForbidRule, Manifest, Source, MANIFEST_NAME};
 use crate::project::Member;
 use crate::registry;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub struct ExternalDep {
@@ -13,15 +13,22 @@ pub struct ExternalDep {
     pub options: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub target: String,
+    pub private: bool,
+    pub local: bool,
+}
+
 pub struct LocalLib {
     pub root: PathBuf,
     pub manifest: Manifest,
-    pub links: Vec<String>,
+    pub links: Vec<Link>,
 }
 
 pub struct MemberLinks {
-    pub links: Vec<String>,
-    pub test_links: Vec<String>,
+    pub links: Vec<Link>,
+    pub test_links: Vec<Link>,
 }
 
 pub struct Graph {
@@ -39,18 +46,25 @@ pub fn canonical(path: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn resolve(members: &[Member]) -> Result<Graph> {
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new() };
+pub fn missing_features<'a>(manifest: &'a Manifest, features: &BTreeSet<String>) -> Vec<&'a str> {
+    manifest.package.required_features.iter().filter(|feature| !features.contains(*feature)).map(String::as_str).collect()
+}
+
+pub fn resolve(members: &[Member], active: &[bool], features: &BTreeSet<String>) -> Result<Graph> {
+    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features };
     let mut member_links = Vec::new();
-    for member in members {
+    for (member, is_active) in members.iter().zip(active) {
+        if !is_active {
+            member_links.push(MemberLinks { links: Vec::new(), test_links: Vec::new() });
+            continue;
+        }
         let manifest = &member.manifest;
         let mut visiting = Vec::new();
-        let links = match manifest.package.kind {
-            Kind::Lib => resolver.add_local(&member.root, &mut visiting)?,
-            Kind::Bin => {
-                visiting.push(member.root.clone());
-                resolver.resolve_dependencies(&member.root, manifest, &manifest.dependencies, &mut visiting)?
-            }
+        let links = if manifest.package.kind.is_library() {
+            resolver.add_local(&member.root, false, &mut visiting)?
+        } else {
+            visiting.push(member.root.clone());
+            resolver.resolve_dependencies(&member.root, manifest, &manifest.dependencies, &mut visiting)?
         };
         let test_links = resolver.resolve_dependencies(&member.root, manifest, &manifest.dev_dependencies, &mut visiting)?;
         member_links.push(MemberLinks { links, test_links });
@@ -62,15 +76,55 @@ pub fn check_dependency(root: &Path, manifest: &Manifest, name: &str) -> Result<
     let (_, spec) = manifest
         .find_dependency(name)
         .with_context(|| format!("`{name}` is not a dependency of `{}`", manifest.package.name))?;
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new() };
+    let all_features = BTreeSet::new();
+    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features: &all_features };
     let mut visiting = vec![canonical(root)?];
     resolver.resolve_one(root, name, spec, &mut visiting)?;
     Ok(())
 }
 
-struct Resolver {
+pub fn check_layering(rules: &[ForbidRule], graph: &Graph, members: &[Member], active: &[bool]) -> Result<()> {
+    if rules.is_empty() {
+        return Ok(());
+    }
+    let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for lib in &graph.local_libs {
+        edges.insert(&lib.manifest.package.name, lib.links.iter().filter(|link| link.local).map(|link| link.target.as_str()).collect());
+    }
+    for ((member, links), is_active) in members.iter().zip(&graph.members).zip(active) {
+        if *is_active && !member.manifest.package.kind.is_library() {
+            edges.insert(member.name(), links.links.iter().filter(|link| link.local).map(|link| link.target.as_str()).collect());
+        }
+    }
+    for rule in rules {
+        let mut path = vec![rule.project.as_str()];
+        if find_path(&edges, &rule.dependency, &mut path) {
+            let reason = rule.reason.as_deref().map(|reason| format!(", {reason}")).unwrap_or_default();
+            bail!("`{}` must not depend on `{}`, but it does through {}{reason}", rule.project, rule.dependency, path.join(" -> "));
+        }
+    }
+    Ok(())
+}
+
+fn find_path<'a>(edges: &BTreeMap<&'a str, Vec<&'a str>>, wanted: &str, path: &mut Vec<&'a str>) -> bool {
+    let current = *path.last().unwrap_or(&"");
+    for next in edges.get(current).into_iter().flatten() {
+        if path.contains(next) {
+            continue;
+        }
+        path.push(next);
+        if *next == wanted || find_path(edges, wanted, path) {
+            return true;
+        }
+        path.pop();
+    }
+    false
+}
+
+struct Resolver<'a> {
     externals: Vec<ExternalDep>,
     local_libs: Vec<LocalLib>,
+    features: &'a BTreeSet<String>,
 }
 
 fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
@@ -81,25 +135,31 @@ fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
     }
 }
 
-impl Resolver {
+impl Resolver<'_> {
     fn resolve_dependencies(
         &mut self,
         base: &Path,
         manifest: &Manifest,
         dependencies: &BTreeMap<String, DependencySpec>,
         visiting: &mut Vec<PathBuf>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Vec<Link>> {
         let mut links = Vec::new();
         for (name, spec) in dependencies {
-            let targets = self
+            if !spec.is_active(self.features) {
+                continue;
+            }
+            let found = self
                 .resolve_one(base, name, spec, visiting)
                 .with_context(|| format!("dependency `{name}` of `{}`", manifest.package.name))?;
-            links.extend(targets);
+            links.extend(found.into_iter().map(|mut link| {
+                link.private = spec.is_private();
+                link
+            }));
         }
         Ok(links)
     }
 
-    fn resolve_one(&mut self, base: &Path, name: &str, spec: &DependencySpec, visiting: &mut Vec<PathBuf>) -> Result<Vec<String>> {
+    fn resolve_one(&mut self, base: &Path, name: &str, spec: &DependencySpec, visiting: &mut Vec<PathBuf>) -> Result<Vec<Link>> {
         match spec.source()? {
             Source::Registry { version } => {
                 let entry = registry::find(name).with_context(|| {
@@ -141,7 +201,7 @@ impl Resolver {
             Source::Path { path } => {
                 let dir = canonical(&base.join(path))?;
                 if dir.join(MANIFEST_NAME).is_file() {
-                    self.add_local(&dir, visiting)
+                    self.add_local(&dir, true, visiting)
                 } else if dir.join("CMakeLists.txt").is_file() {
                     self.add_external(ExternalDep {
                         name: name.to_owned(),
@@ -156,26 +216,39 @@ impl Resolver {
         }
     }
 
-    fn add_local(&mut self, dir: &Path, visiting: &mut Vec<PathBuf>) -> Result<Vec<String>> {
+    fn add_local(&mut self, dir: &Path, as_dependency: bool, visiting: &mut Vec<PathBuf>) -> Result<Vec<Link>> {
         if let Some(existing) = self.local_libs.iter().find(|lib| lib.root == dir) {
-            return Ok(vec![existing.manifest.package.name.clone()]);
+            return Ok(vec![Link { target: existing.manifest.package.name.clone(), private: false, local: true }]);
         }
         if visiting.iter().any(|seen| seen == dir) {
             bail!("{} depends on itself through a chain of path dependencies", dir.display());
         }
-        let manifest = manifest::load(dir)?;
-        if manifest.package.kind != Kind::Lib {
-            bail!("{} is not a library, set kind = \"lib\" in its {MANIFEST_NAME}", dir.display());
+        let mut manifest = manifest::load(dir)?;
+        manifest.build.apply_features(self.features);
+        if !manifest.package.kind.is_library() {
+            bail!("{} is not a library, set kind = \"lib\" or kind = \"shared\" in its {MANIFEST_NAME}", dir.display());
+        }
+        let missing = missing_features(&manifest, self.features);
+        if as_dependency && !missing.is_empty() {
+            bail!(
+                "`{}` needs the feature {} turned on, turn it on or add feature = \"{}\" to the dependency so it is skipped without it",
+                manifest.package.name,
+                missing.join(", "),
+                missing[0]
+            );
         }
         visiting.push(dir.to_path_buf());
         let links = self.resolve_dependencies(dir, &manifest, &manifest.dependencies, visiting)?;
         visiting.pop();
         let name = manifest.package.name.clone();
         self.local_libs.push(LocalLib { root: dir.to_path_buf(), manifest, links });
-        Ok(vec![name])
+        Ok(vec![Link { target: name, private: false, local: true }])
     }
 
-    fn add_external(&mut self, dep: ExternalDep) -> Result<Vec<String>> {
+    fn add_external(&mut self, dep: ExternalDep) -> Result<Vec<Link>> {
+        let links = |targets: &[String]| -> Vec<Link> {
+            targets.iter().map(|target| Link { target: target.clone(), private: false, local: false }).collect()
+        };
         if let Some(existing) = self.externals.iter().find(|existing| existing.name == dep.name) {
             if existing.source_dir != dep.source_dir {
                 bail!(
@@ -185,10 +258,10 @@ impl Resolver {
                     dep.source_dir.display()
                 );
             }
-            return Ok(existing.targets.clone());
+            return Ok(links(&existing.targets));
         }
-        let targets = dep.targets.clone();
+        let found = links(&dep.targets);
         self.externals.push(dep);
-        Ok(targets)
+        Ok(found)
     }
 }

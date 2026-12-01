@@ -1,7 +1,7 @@
 use crate::fetch::GitRef;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,8 +12,19 @@ pub const DEV_DEPENDENCIES: &str = "dev-dependencies";
 const CPP_STANDARDS: &[u32] = &[11, 14, 17, 20, 23, 26];
 const C_STANDARDS: &[u32] = &[99, 11, 17, 23];
 const RESERVED_NAMES: &[&str] = &["all", "clean", "help", "install", "package", "test", "edit_cache", "rebuild_cache"];
+const PLATFORMS: &[&str] = &["windows", "linux", "macos"];
 
-#[derive(Debug, Deserialize)]
+pub fn current_platform() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub package: Package,
@@ -23,10 +34,16 @@ pub struct Manifest {
     pub dev_dependencies: BTreeMap<String, DependencySpec>,
     #[serde(default)]
     pub build: BuildSettings,
+    #[serde(default)]
+    pub generate: Vec<GenerateStep>,
+    #[serde(default)]
+    pub profile: BTreeMap<String, ProfileDef>,
+    #[serde(default)]
+    pub features: BTreeMap<String, FeatureDef>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Package {
     pub name: String,
     #[serde(default = "default_version")]
@@ -38,6 +55,8 @@ pub struct Package {
     pub std: Option<u32>,
     #[serde(default)]
     pub reflection: bool,
+    #[serde(default)]
+    pub required_features: Vec<String>,
 }
 
 impl Package {
@@ -47,6 +66,10 @@ impl Package {
             Lang::C => 17,
         })
     }
+
+    pub fn export_macro_default(&self) -> String {
+        format!("{}_API", self.name.to_ascii_uppercase().replace('-', "_"))
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,6 +78,13 @@ pub enum Kind {
     #[default]
     Bin,
     Lib,
+    Shared,
+}
+
+impl Kind {
+    pub fn is_library(self) -> bool {
+        matches!(self, Kind::Lib | Kind::Shared)
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -65,25 +95,208 @@ pub enum Lang {
     C,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum ExportMacro {
+    Enabled(bool),
+    Named(String),
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(deny_unknown_fields)]
+pub struct FileSettings {
+    #[serde(default)]
+    pub flags: Vec<String>,
+    pub unity: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BuildSettings {
     pub compiler: Option<String>,
-    #[serde(default = "default_true")]
-    pub warnings: bool,
+    pub warnings: Option<bool>,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub public_defines: Vec<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
+    #[serde(default)]
+    pub libs: Vec<String>,
+    #[serde(default)]
+    pub lib_dirs: Vec<String>,
+    pub include: Option<Vec<String>>,
+    pub private_include: Option<Vec<String>>,
+    pub sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub force_include: Vec<String>,
+    #[serde(default)]
+    pub runtime_files: Vec<String>,
+    #[serde(default)]
+    pub optional_runtime_files: Vec<String>,
+    #[serde(default)]
+    pub delay_load: Vec<String>,
+    pub unity: Option<bool>,
+    pub unity_batch: Option<u32>,
+    pub rtti: Option<bool>,
+    pub exceptions: Option<bool>,
+    pub pch: Option<String>,
+    pub export_macro: Option<ExportMacro>,
+    #[serde(default)]
+    pub files: BTreeMap<String, FileSettings>,
+    pub windows: Option<Box<BuildSettings>>,
+    pub linux: Option<Box<BuildSettings>>,
+    pub macos: Option<Box<BuildSettings>>,
+    #[serde(default)]
+    pub when: BTreeMap<String, BuildSettings>,
+    #[serde(default)]
+    pub without: BTreeMap<String, BuildSettings>,
+}
+
+impl BuildSettings {
+    pub fn warnings(&self) -> bool {
+        self.warnings.unwrap_or(true)
+    }
+
+    pub fn include_dirs(&self) -> Vec<String> {
+        self.include.clone().unwrap_or_else(|| vec!["include".to_owned()])
+    }
+
+    pub fn private_include_dirs(&self) -> Vec<String> {
+        self.private_include.clone().unwrap_or_else(|| vec!["src".to_owned()])
+    }
+
+    pub fn export_macro_name(&self, package: &Package) -> Option<String> {
+        match &self.export_macro {
+            None | Some(ExportMacro::Enabled(true)) => Some(package.export_macro_default()),
+            Some(ExportMacro::Enabled(false)) => None,
+            Some(ExportMacro::Named(name)) => Some(name.clone()),
+        }
+    }
+
+    fn merge(&mut self, overlay: BuildSettings) {
+        fn replace<T>(target: &mut Option<T>, value: Option<T>) {
+            if value.is_some() {
+                *target = value;
+            }
+        }
+        replace(&mut self.compiler, overlay.compiler);
+        replace(&mut self.warnings, overlay.warnings);
+        replace(&mut self.include, overlay.include);
+        replace(&mut self.private_include, overlay.private_include);
+        replace(&mut self.unity, overlay.unity);
+        replace(&mut self.unity_batch, overlay.unity_batch);
+        replace(&mut self.rtti, overlay.rtti);
+        replace(&mut self.exceptions, overlay.exceptions);
+        replace(&mut self.pch, overlay.pch);
+        replace(&mut self.export_macro, overlay.export_macro);
+        if let Some(sources) = overlay.sources {
+            self.sources.get_or_insert_with(|| vec!["src/**".to_owned()]).extend(sources);
+        }
+        self.defines.extend(overlay.defines);
+        self.public_defines.extend(overlay.public_defines);
+        self.flags.extend(overlay.flags);
+        self.link_flags.extend(overlay.link_flags);
+        self.libs.extend(overlay.libs);
+        self.lib_dirs.extend(overlay.lib_dirs);
+        self.exclude.extend(overlay.exclude);
+        self.force_include.extend(overlay.force_include);
+        self.runtime_files.extend(overlay.runtime_files);
+        self.optional_runtime_files.extend(overlay.optional_runtime_files);
+        self.delay_load.extend(overlay.delay_load);
+        for (file, settings) in overlay.files {
+            let entry = self.files.entry(file).or_default();
+            entry.flags.extend(settings.flags);
+            replace(&mut entry.unity, settings.unity);
+        }
+        for (feature, settings) in overlay.when {
+            self.when.entry(feature).or_default().merge(settings);
+        }
+        for (feature, settings) in overlay.without {
+            self.without.entry(feature).or_default().merge(settings);
+        }
+    }
+
+    pub fn feature_names(&self) -> impl Iterator<Item = &String> {
+        self.when.keys().chain(self.without.keys())
+    }
+
+    pub fn apply_features(&mut self, features: &BTreeSet<String>) {
+        let on: Vec<BuildSettings> =
+            self.when.iter().filter(|(feature, _)| features.contains(*feature)).map(|(_, settings)| settings.clone()).collect();
+        let off: Vec<BuildSettings> =
+            self.without.iter().filter(|(feature, _)| !features.contains(*feature)).map(|(_, settings)| settings.clone()).collect();
+        for settings in on.into_iter().chain(off) {
+            self.merge(settings);
+        }
+    }
+
+    fn apply_platform(&mut self, platform: &str) {
+        let overlays = [("windows", self.windows.take()), ("linux", self.linux.take()), ("macos", self.macos.take())];
+        for (name, overlay) in overlays {
+            if let Some(overlay) = overlay {
+                if name == platform {
+                    self.merge(*overlay);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateStep {
+    pub name: Option<String>,
+    pub tool: Option<String>,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ProfileDef {
+    pub inherits: Option<String>,
+    pub optimize: Option<bool>,
+    pub debug_info: Option<bool>,
+    pub lto: Option<bool>,
+    pub monolithic: Option<bool>,
+    pub unity: Option<bool>,
+    pub suffix: Option<String>,
     #[serde(default)]
     pub defines: Vec<String>,
     #[serde(default)]
     pub flags: Vec<String>,
-    #[serde(default)]
-    pub libs: Vec<String>,
-    pub pch: Option<String>,
 }
 
-impl Default for BuildSettings {
+#[derive(Debug, Deserialize, Clone)]
+#[serde(untagged)]
+pub enum FeatureDefault {
+    Always(bool),
+    InProfiles(Vec<String>),
+}
+
+impl Default for FeatureDefault {
     fn default() -> Self {
-        Self { compiler: None, warnings: true, defines: Vec::new(), flags: Vec::new(), libs: Vec::new(), pch: None }
+        FeatureDefault::Always(false)
     }
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureDef {
+    #[serde(default)]
+    pub default: FeatureDefault,
+    #[serde(default)]
+    pub defines: Vec<String>,
+    pub description: Option<String>,
+    pub suffix: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -107,6 +320,10 @@ pub struct DetailedDependency {
     pub targets: Vec<String>,
     #[serde(default)]
     pub options: BTreeMap<String, OptionValue>,
+    pub feature: Option<String>,
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -135,6 +352,13 @@ pub enum Source<'a> {
 }
 
 impl DependencySpec {
+    fn detail(&self) -> Option<&DetailedDependency> {
+        match self {
+            DependencySpec::Version(_) => None,
+            DependencySpec::Detailed(detail) => Some(detail),
+        }
+    }
+
     pub fn source(&self) -> Result<Source<'_>> {
         let detail = match self {
             DependencySpec::Version(version) => return Ok(Source::Registry { version }),
@@ -158,28 +382,31 @@ impl DependencySpec {
     }
 
     pub fn targets(&self) -> &[String] {
-        match self {
-            DependencySpec::Version(_) => &[],
-            DependencySpec::Detailed(detail) => &detail.targets,
-        }
+        self.detail().map_or(&[], |detail| &detail.targets)
     }
 
     pub fn options(&self) -> Vec<(String, String)> {
-        match self {
-            DependencySpec::Version(_) => Vec::new(),
-            DependencySpec::Detailed(detail) => {
-                detail.options.iter().map(|(key, value)| (key.clone(), value.to_cmake())).collect()
-            }
-        }
+        self.detail()
+            .map(|detail| detail.options.iter().map(|(key, value)| (key.clone(), value.to_cmake())).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.detail().is_some_and(|detail| detail.private)
+    }
+
+    pub fn is_active(&self, features: &BTreeSet<String>) -> bool {
+        let Some(detail) = self.detail() else {
+            return true;
+        };
+        let feature_on = detail.feature.as_ref().is_none_or(|feature| features.contains(feature));
+        let platform_matches = detail.platform.as_deref().is_none_or(|platform| platform == current_platform());
+        feature_on && platform_matches
     }
 }
 
 fn default_version() -> String {
     "0.1.0".to_owned()
-}
-
-fn default_true() -> bool {
-    true
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -200,6 +427,18 @@ pub struct WorkspaceManifest {
     pub workspace: Workspace,
     #[serde(default)]
     pub build: WorkspaceBuild,
+    #[serde(default)]
+    pub profile: BTreeMap<String, ProfileDef>,
+    #[serde(default)]
+    pub features: BTreeMap<String, FeatureDef>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ForbidRule {
+    pub project: String,
+    pub dependency: String,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +447,8 @@ pub struct Workspace {
     #[serde(default)]
     pub members: Vec<String>,
     pub default_run: Option<String>,
+    #[serde(default)]
+    pub forbid: Vec<ForbidRule>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -232,7 +473,9 @@ pub fn load_any(root: &Path) -> Result<AnyManifest> {
     if table.contains_key("package") {
         bail!("{} has both [workspace] and [package], keep it to [workspace] and give each project its own member folder", path.display());
     }
-    Ok(AnyManifest::Workspace(toml::from_str(&text).with_context(invalid)?))
+    let workspace: WorkspaceManifest = toml::from_str(&text).with_context(invalid)?;
+    validate_profiles_and_features(&workspace.profile, &workspace.features).with_context(invalid)?;
+    Ok(AnyManifest::Workspace(workspace))
 }
 
 pub fn add_workspace_member(workspace_root: &Path, member: &str) -> Result<bool> {
@@ -256,8 +499,17 @@ pub fn add_workspace_member(workspace_root: &Path, member: &str) -> Result<bool>
     Ok(true)
 }
 
+fn validate_profiles_and_features(profiles: &BTreeMap<String, ProfileDef>, features: &BTreeMap<String, FeatureDef>) -> Result<()> {
+    for name in profiles.keys().chain(features.keys()) {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("`{name}` is not a valid profile or feature name, use letters, digits, `-` and `_`");
+        }
+    }
+    Ok(())
+}
+
 pub fn parse(text: &str) -> Result<Manifest> {
-    let manifest: Manifest = toml::from_str(text)?;
+    let mut manifest: Manifest = toml::from_str(text)?;
     validate_name(&manifest.package.name)?;
     let standard = manifest.package.standard();
     let allowed = match manifest.package.lang {
@@ -270,6 +522,20 @@ pub fn parse(text: &str) -> Result<Manifest> {
     if manifest.package.reflection && (manifest.package.lang != Lang::Cpp || standard < 26) {
         bail!("reflection = true needs a C++ project with std = 26");
     }
+    for (name, spec) in manifest.dependencies.iter().chain(&manifest.dev_dependencies) {
+        if let Some(platform) = spec.detail().and_then(|detail| detail.platform.as_deref()) {
+            if !PLATFORMS.contains(&platform) {
+                bail!("dependency `{name}` names platform `{platform}`, use one of {PLATFORMS:?}");
+            }
+        }
+    }
+    for step in &manifest.generate {
+        if step.tool.is_some() == step.command.is_some() {
+            bail!("each [[generate]] step needs exactly one of `tool` (a program in the workspace) or `command`");
+        }
+    }
+    validate_profiles_and_features(&manifest.profile, &manifest.features)?;
+    manifest.build.apply_platform(current_platform());
     Ok(manifest)
 }
 
@@ -351,7 +617,7 @@ mod tests {
         .unwrap();
         assert_eq!(manifest.package.kind, Kind::Bin);
         assert_eq!(manifest.package.standard(), 23);
-        assert!(manifest.build.warnings);
+        assert!(manifest.build.warnings());
         assert!(matches!(manifest.dependencies["raylib"].source().unwrap(), Source::Registry { version: "6.2" }));
         assert!(matches!(manifest.dependencies["fmt"].source().unwrap(), Source::Registry { version: "12.1.0" }));
         assert!(matches!(manifest.dependencies["engine"].source().unwrap(), Source::Path { path: "../engine" }));
@@ -368,6 +634,87 @@ mod tests {
         assert!(parse("[package]\nname = \"ok\"\nlang = \"c\"\nstd = 17").is_ok());
         assert!(parse("[package]\nname = \"ok\"\nreflection = true").is_err());
         assert!(parse("[package]\nname = \"ok\"\nstd = 26\nreflection = true").is_ok());
+    }
+
+    #[test]
+    fn applies_only_the_current_platform_overlay() {
+        let manifest = parse(
+            r#"
+            [package]
+            name = "glfw"
+            kind = "lib"
+
+            [build]
+            defines = ["COMMON"]
+            sources = ["src/init.c"]
+
+            [build.windows]
+            defines = ["_GLFW_WIN32"]
+            sources = ["src/win32_init.c"]
+            libs = ["gdi32"]
+
+            [build.linux]
+            defines = ["_GLFW_X11"]
+            sources = ["src/x11_init.c"]
+            "#,
+        )
+        .unwrap();
+        let build = &manifest.build;
+        assert!(build.windows.is_none() && build.linux.is_none());
+        assert_eq!(build.defines[0], "COMMON");
+        let expected = if cfg!(windows) { "_GLFW_WIN32" } else { "_GLFW_X11" };
+        assert_eq!(build.defines.last().unwrap(), expected);
+        assert_eq!(build.sources.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn gates_dependencies_on_features_and_platforms() {
+        let manifest = parse(
+            r#"
+            [package]
+            name = "runtime"
+            kind = "shared"
+
+            [dependencies]
+            always = { path = "../always" }
+            aftermath = { path = "../aftermath", feature = "aftermath" }
+            winonly = { path = "../winonly", platform = "windows" }
+            "#,
+        )
+        .unwrap();
+        let none = BTreeSet::new();
+        let with_aftermath: BTreeSet<String> = ["aftermath".to_owned()].into();
+        assert!(manifest.dependencies["always"].is_active(&none));
+        assert!(!manifest.dependencies["aftermath"].is_active(&none));
+        assert!(manifest.dependencies["aftermath"].is_active(&with_aftermath));
+        assert_eq!(manifest.dependencies["winonly"].is_active(&none), cfg!(windows));
+        assert_eq!(manifest.build.export_macro_name(&manifest.package).as_deref(), Some("RUNTIME_API"));
+    }
+
+    #[test]
+    fn feature_overlays_apply_when_on_or_off() {
+        let manifest = parse(
+            r#"
+            [package]
+            name = "runtime"
+            kind = "shared"
+
+            [build.when.devui]
+            public-defines = ["LUMINA_DEVUI"]
+
+            [build.without.devui]
+            exclude = ["Source/Tools/UI/ImGui"]
+            "#,
+        )
+        .unwrap();
+        let mut with_devui = manifest.build.clone();
+        with_devui.apply_features(&["devui".to_owned()].into());
+        assert_eq!(with_devui.public_defines, ["LUMINA_DEVUI"]);
+        assert!(with_devui.exclude.is_empty());
+        let mut without = manifest.build.clone();
+        without.apply_features(&BTreeSet::new());
+        assert!(without.public_defines.is_empty());
+        assert_eq!(without.exclude, ["Source/Tools/UI/ImGui"]);
     }
 
     #[test]

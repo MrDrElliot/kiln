@@ -12,6 +12,8 @@ use std::process::Command;
 pub struct NewOptions {
     #[arg(long, help = "Create a static library instead of an executable")]
     pub lib: bool,
+    #[arg(long, conflicts_with = "lib", help = "Create a shared library (DLL or .so) with an export macro")]
+    pub shared: bool,
     #[arg(long, help = "Use C instead of C++")]
     pub c: bool,
     #[arg(long, value_delimiter = ',', help = "Built-in libraries to add, such as --with raylib,glm")]
@@ -24,7 +26,7 @@ pub struct NewOptions {
     pub compiler: Option<String>,
     #[arg(
         long,
-        conflicts_with_all = ["lib", "c", "with", "std", "reflection"],
+        conflicts_with_all = ["lib", "shared", "c", "with", "std", "reflection"],
         help = "Create a workspace that holds several projects, add them with `kiln new` inside it"
     )]
     pub workspace: bool,
@@ -32,10 +34,10 @@ pub struct NewOptions {
 
 impl NewOptions {
     fn kind(&self) -> Kind {
-        if self.lib {
-            Kind::Lib
-        } else {
-            Kind::Bin
+        match (self.lib, self.shared) {
+            (true, _) => Kind::Lib,
+            (_, true) => Kind::Shared,
+            _ => Kind::Bin,
         }
     }
 
@@ -51,8 +53,10 @@ impl NewOptions {
         match (self.lang(), self.kind()) {
             (Lang::Cpp, Kind::Bin) => "C++ program",
             (Lang::Cpp, Kind::Lib) => "C++ library",
+            (Lang::Cpp, Kind::Shared) => "C++ shared library",
             (Lang::C, Kind::Bin) => "C program",
             (Lang::C, Kind::Lib) => "C library",
+            (Lang::C, Kind::Shared) => "C shared library",
         }
     }
 }
@@ -161,7 +165,7 @@ const CPP_LIB_HEADER: &str = r#"#pragma once
 
 namespace @IDENT@
 {
-    int add(int a, int b);
+    @API@int add(int a, int b);
 }
 "#;
 
@@ -178,7 +182,7 @@ namespace @IDENT@
 
 const C_LIB_HEADER: &str = r#"#pragma once
 
-int @IDENT@_add(int a, int b);
+@API@int @IDENT@_add(int a, int b);
 "#;
 
 const C_LIB_SOURCE: &str = r#"#include "@NAME@/@NAME@.h"
@@ -204,7 +208,7 @@ pub fn new_project(cwd: &Path, name: &str, options: &NewOptions) -> Result<()> {
     fs::create_dir_all(&root).with_context(|| format!("could not create {}", root.display()))?;
     write_project(&root, name, options, &dependencies, in_workspace)?;
     ui::status("Created", &format!("{} `{name}`", options.describe()));
-    let verb = if options.lib { "build" } else { "run" };
+    let verb = if options.kind().is_library() { "build" } else { "run" };
     if in_workspace {
         if manifest::add_workspace_member(cwd, name)? {
             ui::status("Added", &format!("`{name}` to the workspace members"));
@@ -276,8 +280,9 @@ fn resolve_with(options: &NewOptions) -> Result<Vec<(&'static RegistryEntry, Str
         .collect()
 }
 
-fn fill(template: &str, name: &str) -> String {
-    template.replace("@NAME@", name).replace("@IDENT@", &name.replace('-', "_"))
+fn fill(template: &str, name: &str, kind: Kind) -> String {
+    let api = if kind == Kind::Shared { format!("{}_API ", name.to_ascii_uppercase().replace('-', "_")) } else { String::new() };
+    template.replace("@NAME@", name).replace("@IDENT@", &name.replace('-', "_")).replace("@API@", &api)
 }
 
 fn write_new(path: &Path, contents: &str) -> Result<()> {
@@ -292,8 +297,10 @@ fn write_new(path: &Path, contents: &str) -> Result<()> {
 
 fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&RegistryEntry, String)]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
-    if options.kind() == Kind::Lib {
-        text.push_str("kind = \"lib\"\n");
+    match options.kind() {
+        Kind::Lib => text.push_str("kind = \"lib\"\n"),
+        Kind::Shared => text.push_str("kind = \"shared\"\n"),
+        Kind::Bin => {}
     }
     let default_standard = match options.lang() {
         Lang::Cpp if options.reflection => 26,
@@ -340,7 +347,8 @@ fn write_project(
     let uses_raylib = dependencies.iter().any(|(entry, _)| entry.name == "raylib");
     let src = root.join("src");
     let include = root.join("include").join(name);
-    match (options.kind(), options.lang()) {
+    let kind = options.kind();
+    match (kind, options.lang()) {
         (Kind::Bin, lang) => {
             let template = match (uses_raylib, lang) {
                 (true, _) => RAYLIB_MAIN,
@@ -349,15 +357,15 @@ fn write_project(
                 (false, Lang::C) => C_MAIN,
             };
             let file = if lang == Lang::Cpp { "main.cpp" } else { "main.c" };
-            write_new(&src.join(file), &fill(template, name))?;
+            write_new(&src.join(file), &fill(template, name, kind))?;
         }
-        (Kind::Lib, Lang::Cpp) => {
-            write_new(&include.join(format!("{name}.hpp")), &fill(CPP_LIB_HEADER, name))?;
-            write_new(&src.join(format!("{name}.cpp")), &fill(CPP_LIB_SOURCE, name))?;
+        (Kind::Lib | Kind::Shared, Lang::Cpp) => {
+            write_new(&include.join(format!("{name}.hpp")), &fill(CPP_LIB_HEADER, name, kind))?;
+            write_new(&src.join(format!("{name}.cpp")), &fill(CPP_LIB_SOURCE, name, kind))?;
         }
-        (Kind::Lib, Lang::C) => {
-            write_new(&include.join(format!("{name}.h")), &fill(C_LIB_HEADER, name))?;
-            write_new(&src.join(format!("{name}.c")), &fill(C_LIB_SOURCE, name))?;
+        (Kind::Lib | Kind::Shared, Lang::C) => {
+            write_new(&include.join(format!("{name}.h")), &fill(C_LIB_HEADER, name, kind))?;
+            write_new(&src.join(format!("{name}.c")), &fill(C_LIB_SOURCE, name, kind))?;
         }
     }
 
