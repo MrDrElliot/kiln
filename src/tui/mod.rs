@@ -204,6 +204,8 @@ fn run_external(args: &[String], dir: &Path) -> Result<bool> {
     Ok(status.success())
 }
 
+const WORKSPACE_CHOICE: &str = "workspace:";
+
 pub fn has_manifest_above(dir: &Path) -> bool {
     dir.ancestors().any(|folder| folder.join(MANIFEST_NAME).is_file())
 }
@@ -874,7 +876,10 @@ impl App {
             PickNext::DependencyKind => match choice.map(|option| option.value).as_deref() {
                 Some("git") => self.prompt("Git repository URL", "such as https://github.com/owner/library", PromptNext::GitUrl),
                 Some("path") => self.prompt("Folder", "relative to this project, holding a kiln.toml or a CMakeLists.txt", PromptNext::PathDependency),
-                Some(name) => self.pick_registry_version(name.to_owned()),
+                Some(value) => match value.strip_prefix(WORKSPACE_CHOICE) {
+                    Some(member) => self.add_workspace_dependency(member),
+                    None => self.pick_registry_version(value.to_owned()),
+                },
                 None => {}
             },
             PickNext::RegistryVersion { name } => {
@@ -1182,14 +1187,42 @@ impl App {
         self.clamp();
     }
 
+    fn prompt_new_member(&mut self) {
+        self.prompt("New project name", "it is created inside the workspace and added to its members", PromptNext::NewMemberName);
+    }
+
+    fn workspace_library_options(&self) -> Vec<PickOption> {
+        let Some(project) = &self.project else { return Vec::new() };
+        let current = project.members.get(self.member);
+        project
+            .members
+            .iter()
+            .filter(|member| member.manifest.package.kind.is_library() && current.is_none_or(|current| current.root != member.root))
+            .filter(|member| current.is_none_or(|current| current.manifest.find_dependency(member.name()).is_none()))
+            .map(|member| {
+                let origin = if member.inherited { "from the extended workspace" } else { "in this workspace" };
+                PickOption::new(member.name(), format!("{WORKSPACE_CHOICE}{}", member.name()), format!("project {origin}"))
+            })
+            .collect()
+    }
+
+    fn add_workspace_dependency(&mut self, name: &str) {
+        let Some(member) = self.project.as_ref().and_then(|project| project.members.get(self.member)).map(|member| member.root.clone()) else {
+            return;
+        };
+        let mut table = toml_edit::InlineTable::new();
+        table.insert("workspace", true.into());
+        let result = manifest::set_dependency(&member, DEPENDENCIES, name, toml_edit::Item::Value(table.into()))
+            .map(|()| format!("Added {name} from the workspace"));
+        self.after_member_change(result);
+        self.select_named(name);
+    }
+
     fn add_item(&mut self) -> Outcome {
         match self.tab {
             Tab::Dependencies => {
-                let mut options: Vec<PickOption> = REGISTRY
-                    .iter()
-                    .filter(|entry| !entry.hidden)
-                    .map(|entry| PickOption::new(entry.name, entry.name, entry.description))
-                    .collect();
+                let mut options = self.workspace_library_options();
+                options.extend(REGISTRY.iter().filter(|entry| !entry.hidden).map(|entry| PickOption::new(entry.name, entry.name, entry.description)));
                 options.push(PickOption::new("Git repository...", "git", "any CMake project from git"));
                 options.push(PickOption::new("Local folder...", "path", "a kiln library or CMake project on disk"));
                 self.mode = Mode::Pick { title: format!("Add a dependency to {}", self.member_name()), options, selected: 0, multi: false, next: PickNext::DependencyKind };
@@ -1197,7 +1230,8 @@ impl App {
             Tab::Profiles => self.prompt("New profile name", "such as profiling or final", PromptNext::NewProfile),
             Tab::Features => self.prompt("New feature name", "such as logging or tools", PromptNext::NewFeature),
             Tab::Toolchains => self.prompt("Toolchain name", "such as gcc-trunk", PromptNext::ToolchainName),
-            Tab::Workspace => self.prompt("New project name", "it is created inside the workspace and added to its members", PromptNext::NewMemberName),
+            Tab::Workspace => self.prompt_new_member(),
+            Tab::Overview if self.project.as_ref().is_some_and(|project| project.is_workspace) => self.prompt_new_member(),
             _ => {}
         }
         Outcome::Continue
@@ -1684,6 +1718,38 @@ description = \"verbose logs\"
         let app = App::new(&dir);
         let text = screen(&app, 110, 30);
         assert!(text.contains("could not be loaded") && !text.contains("no kiln.toml here"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn overview_adds_projects_and_dependencies_offer_workspace_libraries() {
+        let dir = std::env::temp_dir().join(format!("kiln-tui-workspace-libs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for (name, kind) in [("emulator", "lib"), ("app", "bin")] {
+            fs::create_dir_all(dir.join(name).join("src")).unwrap();
+            fs::write(dir.join(name).join(MANIFEST_NAME), format!("[package]\nname = \"{name}\"\nkind = \"{kind}\"\n\n[dependencies]\n")).unwrap();
+        }
+        fs::write(dir.join(MANIFEST_NAME), "[workspace]\nmembers = [\"emulator\", \"app\"]\n").unwrap();
+        let mut app = App::new(&dir);
+        assert_eq!(app.tab, Tab::Overview);
+        assert!(screen(&app, 110, 30).contains("Press a to add a project."));
+        press(&mut app, &[KeyCode::Char('a')]);
+        type_text(&mut app, "tools");
+        press(&mut app, &[KeyCode::Enter]);
+        match app.handle_key(key(KeyCode::Enter)) {
+            Outcome::External { args, .. } => assert_eq!(args, ["new", "tools"]),
+            _ => panic!("adding a project from the overview should hand off to kiln new"),
+        }
+
+        app.switch_tab(Tab::Dependencies);
+        app.member = 1;
+        press(&mut app, &[KeyCode::Char('a')]);
+        assert!(screen(&app, 110, 30).contains("project in this workspace"));
+        press(&mut app, &[KeyCode::Enter]);
+        let text = fs::read_to_string(dir.join("app").join(MANIFEST_NAME)).unwrap();
+        assert!(text.contains("emulator = { workspace = true }"), "{text}");
+        press(&mut app, &[KeyCode::Char('a')]);
+        assert!(!screen(&app, 110, 30).contains("project in this workspace"), "a library already linked is not offered again");
         fs::remove_dir_all(&dir).unwrap();
     }
 

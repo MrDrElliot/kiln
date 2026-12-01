@@ -97,8 +97,9 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("{deps} dependencies"), Style::new().fg(MUTED)),
         ]));
     }
-    if project.members.is_empty() {
-        lines.push(Line::from(Span::styled("  No projects yet. Press a in the Workspace tab to create the first one.", Style::new().fg(MUTED))));
+    if project.is_workspace {
+        let hint = if project.members.is_empty() { "  No projects yet. Press a to create the first one." } else { "  Press a to add a project." };
+        lines.push(Line::from(Span::styled(hint, Style::new().fg(MUTED))));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -206,6 +207,9 @@ fn hints(app: &App) -> &'static str {
         Mode::Confirm { .. } => "y yes  n no",
         Mode::Help => "any key to close",
         Mode::Normal if app.project.is_none() => "n new project  i set up this folder  q quit",
+        Mode::Normal if app.tab == Tab::Overview && app.project.as_ref().is_some_and(|project| project.is_workspace) => {
+            "a new project  enter change  b r t build run test  ? help  q quit"
+        }
         Mode::Normal => match (app.tab, app.focus) {
             (Tab::Dependencies, Focus::List) => "a add  d remove  v tests only  enter edit  [ ] project  b r t build run test  ? help  q quit",
             (Tab::Profiles | Tab::Features | Tab::Toolchains, Focus::List) => "a add  d remove  enter edit  tab next tab  b r t build run test  ? help  q quit",
