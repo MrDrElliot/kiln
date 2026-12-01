@@ -2,7 +2,8 @@ use crate::builder::{self, BuildOptions, Goal};
 use crate::cmake_gen;
 use crate::config;
 use crate::fetch;
-use crate::manifest::{self, DependencySpec, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::manifest::{self, DependencySpec, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::project::Project;
 use crate::registry::{self, RegistryEntry, REGISTRY};
 use crate::resolve;
 use crate::toolchain;
@@ -60,7 +61,7 @@ fn string_array(items: &[String]) -> toml_edit::Value {
 }
 
 pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
-    let root = manifest::find_root(cwd)?;
+    let root = member_root(cwd)?;
     let (name, requested) = split_spec(&args.package);
 
     if args.git.is_none() && args.path.is_none() {
@@ -113,7 +114,7 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
 }
 
 pub fn remove(cwd: &Path, name: &str) -> Result<()> {
-    let root = manifest::find_root(cwd)?;
+    let root = member_root(cwd)?;
     let Some(section) = manifest::remove_dependency(&root, name)? else {
         bail!("`{name}` is not a dependency in {}", manifest::MANIFEST_NAME);
     };
@@ -129,42 +130,55 @@ fn section_note(section: &str) -> &'static str {
     }
 }
 
+fn member_root(cwd: &Path) -> Result<PathBuf> {
+    Ok(Project::locate(cwd)?.current_member()?.root.clone())
+}
+
 pub fn build(cwd: &Path, options: &BuildOptions) -> Result<()> {
-    let root = manifest::find_root(cwd)?;
-    let manifest = manifest::load(&root)?;
-    builder::build(&root, &manifest, options, Goal::Program)?;
+    let project = Project::locate(cwd)?;
+    let selection = project.selection(options.package.as_deref())?;
+    builder::build(&project, &selection, options, Goal::Program)?;
     Ok(())
 }
 
 pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[String]) -> Result<ExitCode> {
-    let root = manifest::find_root(cwd)?;
-    let manifest = manifest::load(&root)?;
-    let layout = cmake_gen::test_layout(&root);
-    let selected: Vec<&PathBuf> = layout
-        .tests
-        .iter()
-        .filter(|test| filter.is_none_or(|wanted| cmake_gen::test_name(test).contains(wanted)))
-        .collect();
-    if let (Some(wanted), true, false) = (filter, selected.is_empty(), layout.tests.is_empty()) {
-        bail!("no test in tests/ has `{wanted}` in its name");
+    let project = Project::locate(cwd)?;
+    let selection = project.selection(options.package.as_deref())?;
+    let mut planned: Vec<(usize, PathBuf)> = Vec::new();
+    let mut any_tests = false;
+    for index in &selection {
+        let layout = cmake_gen::test_layout(&project.members[*index].root);
+        any_tests |= !layout.tests.is_empty();
+        planned.extend(
+            layout
+                .tests
+                .into_iter()
+                .filter(|test| filter.is_none_or(|wanted| cmake_gen::test_name(test).contains(wanted)))
+                .map(|test| (*index, test)),
+        );
     }
-    let binary_dir = builder::build(&root, &manifest, options, Goal::Tests)?;
+    if let (Some(wanted), true, true) = (filter, planned.is_empty(), any_tests) {
+        bail!("no test has `{wanted}` in its file name");
+    }
+    let binary_dir = builder::build(&project, &selection, options, Goal::Tests)?;
 
     let mut failed = Vec::new();
-    for test in &selected {
+    for (index, test) in &planned {
+        let member = &project.members[*index];
         let name = cmake_gen::test_name(test);
-        let executable = builder::test_executable_path(&binary_dir, test);
-        let file = test.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
-        ui::status("Running", &format!("tests/{file}"));
+        let executable = builder::test_executable_path(&binary_dir, member, test);
+        let shown = test.strip_prefix(&project.root).unwrap_or(test).to_string_lossy().replace('\\', "/");
+        ui::status("Running", &shown);
         let status = Command::new(&executable)
             .args(args)
-            .current_dir(&root)
+            .current_dir(&member.root)
             .status()
             .with_context(|| format!("could not start {}", executable.display()))?;
         if !status.success() {
-            failed.push(name);
+            failed.push(if project.is_workspace { format!("{}/{name}", member.name()) } else { name });
         }
     }
+    let selected = planned;
 
     let passed = selected.len() - failed.len();
     if failed.is_empty() {
@@ -177,25 +191,23 @@ pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[St
 }
 
 pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCode> {
-    let root = manifest::find_root(cwd)?;
-    let manifest = manifest::load(&root)?;
-    if manifest.package.kind == Kind::Lib {
-        bail!("`{}` is a library, there is nothing to run (use `kiln build`)", manifest.package.name);
-    }
-    let binary_dir = builder::build(&root, &manifest, options, Goal::Program)?;
-    let executable = builder::executable_path(&binary_dir, &manifest);
-    let shown = executable.strip_prefix(&root).unwrap_or(&executable);
+    let project = Project::locate(cwd)?;
+    let index = project.runnable(options.package.as_deref())?;
+    let member = &project.members[index];
+    let binary_dir = builder::build(&project, &[index], options, Goal::Program)?;
+    let executable = builder::executable_path(&binary_dir, member);
+    let shown = executable.strip_prefix(&project.root).unwrap_or(&executable);
     ui::status("Running", &shown.display().to_string());
     let status = Command::new(&executable)
         .args(args)
-        .current_dir(&root)
+        .current_dir(&member.root)
         .status()
         .with_context(|| format!("could not start {}", executable.display()))?;
     Ok(match status.code() {
         Some(0) => ExitCode::SUCCESS,
         Some(code) => {
             let shown_code = if code < 0 { format!("{:#010x}", code as u32) } else { code.to_string() };
-            ui::warn(&format!("`{}` exited with code {shown_code}", manifest.package.name));
+            ui::warn(&format!("`{}` exited with code {shown_code}", member.name()));
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         None => ExitCode::FAILURE,
@@ -203,7 +215,7 @@ pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCo
 }
 
 pub fn clean(cwd: &Path) -> Result<()> {
-    let root = manifest::find_root(cwd)?;
+    let root = Project::locate(cwd)?.root;
     let target = root.join("target");
     if target.exists() {
         fs::remove_dir_all(&target).with_context(|| format!("could not delete {}", target.display()))?;
@@ -223,7 +235,7 @@ pub fn list() {
 }
 
 pub fn update(cwd: &Path, only: Option<&str>) -> Result<()> {
-    let root = manifest::find_root(cwd)?;
+    let root = member_root(cwd)?;
     let manifest = manifest::load(&root)?;
     let mut matched = false;
     let mut changed = 0;
@@ -346,13 +358,16 @@ fn collect_formattable(dir: &Path, found: &mut Vec<PathBuf>) {
 }
 
 pub fn fmt(cwd: &Path, check: bool) -> Result<ExitCode> {
-    let root = manifest::find_root(cwd)?;
+    let project = Project::locate(cwd)?;
+    let root = project.root.clone();
     if !toolchain::runs("clang-format") {
         bail!("`clang-format` was not found on PATH, it comes with LLVM (`winget install LLVM.LLVM`) or your package manager");
     }
     let mut files = Vec::new();
-    for dir in ["src", "include", "tests"] {
-        collect_formattable(&root.join(dir), &mut files);
+    for index in project.selection(None)? {
+        for dir in ["src", "include", "tests"] {
+            collect_formattable(&project.members[index].root.join(dir), &mut files);
+        }
     }
     files.sort();
     if files.is_empty() {

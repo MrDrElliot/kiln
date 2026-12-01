@@ -26,6 +26,7 @@ On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or
 |---|---|
 | `kiln new <name>` | Create a project in a new folder. `--lib` for a static library, `--c` for C, `--with raylib,glm` to add libraries, `--std 26` for a standard, `--reflection` for a C++26 reflection starter, `--compiler msvc` to pick a compiler. |
 | `kiln init` | Same as `new`, in the current folder. |
+| `kiln new <name> --workspace` | Create a workspace for several projects, such as a library and the app that uses it. `kiln new` inside it adds members. |
 | `kiln add <lib>` | Add a built-in library at its newest release. `kiln add raylib@5` picks the newest 5.x. |
 | `kiln add <name> --git <url> --target <cmake target>` | Add any CMake project from git. Also takes `--tag`, `--branch` or `--rev`. |
 | `kiln add <name> --path ../engine` | Add a local kiln library or a local CMake project. |
@@ -35,6 +36,7 @@ On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or
 | `kiln run` | Build and run (alias `r`). `kiln run --release -- arg1 arg2` passes arguments. The program runs from the project folder, so relative paths like `assets/player.png` work. |
 | `kiln test` | Build and run every test program in `tests/` (alias `t`). `kiln test math` runs only tests with `math` in the file name. |
 | `kiln build --compiler <name>` | Build, run or test with another compiler just this once. Its output goes to `target/<name>/`, so switching back costs nothing. |
+| `kiln build -p <name>` | In a workspace, build, run or test one member from anywhere in it. |
 | `kiln fmt` | Format `src/`, `include/` and `tests/` with clang-format. `--check` only reports. |
 | `kiln toolchain list` | Show every compiler kiln can use, its version and whether it supports C++26 reflection. |
 | `kiln toolchain add <name> <path>` | Register a GCC or clang build, such as a trunk build, by its folder or its `g++`/`clang++`. |
@@ -93,6 +95,33 @@ mygame/
 ```
 
 A library's `include/` folder is visible to everything that depends on it, so `#include "engine/engine.hpp"` works in a game that adds `engine` by path.
+
+## Workspaces
+
+A workspace keeps a library and the programs that use it together, built as one.
+
+```powershell
+kiln new emu --workspace
+cd emu
+kiln new chip8 --lib
+kiln new chip8-app --with raylib
+cd chip8-app
+kiln add chip8 --path ../chip8
+```
+
+```
+emu/
+  kiln.toml          [workspace] members = ["chip8", "chip8-app"]
+  chip8/             the emulator core, with its own tests/
+  chip8-app/         the raylib frontend, links chip8
+  target/            one build for every member
+```
+
+- `kiln new` inside a workspace adds the new project to `members`, and members share the workspace's git repository, `.gitignore` and `.clang-format`.
+- At the workspace root, `kiln build` and `kiln test` cover every member, and `kiln run` runs the program. With several programs, pick one with `-p` or set `default-run = "chip8-app"` under `[workspace]`.
+- Inside a member folder the same commands only build and test that member, and `-p <name>` picks a member from anywhere.
+- Every member builds into the workspace's `target/`, so a library like raylib is compiled once for all of them, and `compile_commands.json` sits at the root where clangd finds it from any member.
+- The compiler comes from `[build] compiler` in the workspace's `kiln.toml` (or `--compiler`), since everything is one build. Other settings such as `std`, `warnings`, `defines` and `pch` stay per member.
 
 ## Compilers and toolchains
 

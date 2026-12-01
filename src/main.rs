@@ -5,6 +5,7 @@ mod config;
 mod fetch;
 mod manifest;
 mod msvc;
+mod project;
 mod registry;
 mod resolve;
 mod scaffold;

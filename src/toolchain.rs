@@ -1,6 +1,5 @@
 use crate::config::{self, Family, ToolchainEntry};
 use crate::fetch::kiln_home;
-use crate::manifest::Manifest;
 use crate::msvc;
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -84,8 +83,8 @@ impl Toolchain {
         }
     }
 
-    pub fn select(requested: Option<&str>, manifest: &Manifest) -> Result<Self> {
-        match requested.or(manifest.build.compiler.as_deref()) {
+    pub fn select(requested: Option<&str>, configured: Option<&str>) -> Result<Self> {
+        match requested.or(configured) {
             Some("gcc") => Ok(Self::gnu_like("gcc", Family::Gcc, "gcc", "g++", false)),
             Some("clang") => Ok(Self::gnu_like("clang", Family::Clang, "clang", "clang++", false)),
             Some("msvc") if !cfg!(windows) => bail!("the msvc compiler only works on Windows"),

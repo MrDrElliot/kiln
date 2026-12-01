@@ -1,5 +1,5 @@
 use crate::commands::{resolve_registry_version, split_spec};
-use crate::manifest::{self, Kind, Lang, MANIFEST_NAME};
+use crate::manifest::{self, AnyManifest, Kind, Lang, MANIFEST_NAME};
 use crate::registry::RegistryEntry;
 use crate::ui;
 use anyhow::{bail, Context, Result};
@@ -22,6 +22,12 @@ pub struct NewOptions {
     pub reflection: bool,
     #[arg(long, help = "Compiler or toolchain to write into [build], such as msvc or gcc-trunk")]
     pub compiler: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["lib", "c", "with", "std", "reflection"],
+        help = "Create a workspace that holds several projects, add them with `kiln new` inside it"
+    )]
+    pub workspace: bool,
 }
 
 impl NewOptions {
@@ -189,12 +195,42 @@ pub fn new_project(cwd: &Path, name: &str, options: &NewOptions) -> Result<()> {
     if root.exists() {
         bail!("{} already exists", root.display());
     }
+    if options.workspace {
+        fs::create_dir_all(&root).with_context(|| format!("could not create {}", root.display()))?;
+        return create_workspace(&root, name, options);
+    }
     let dependencies = resolve_with(options)?;
+    let in_workspace = is_workspace_root(cwd);
     fs::create_dir_all(&root).with_context(|| format!("could not create {}", root.display()))?;
-    write_project(&root, name, options, &dependencies)?;
+    write_project(&root, name, options, &dependencies, in_workspace)?;
     ui::status("Created", &format!("{} `{name}`", options.describe()));
-    let next = if options.lib { "kiln build" } else { "kiln run" };
-    eprintln!("\nNext:\n    cd {name}\n    {next}");
+    let verb = if options.lib { "build" } else { "run" };
+    if in_workspace {
+        if manifest::add_workspace_member(cwd, name)? {
+            ui::status("Added", &format!("`{name}` to the workspace members"));
+        }
+        eprintln!("\nNext:\n    kiln {verb} -p {name}");
+    } else {
+        eprintln!("\nNext:\n    cd {name}\n    kiln {verb}");
+    }
+    Ok(())
+}
+
+fn is_workspace_root(dir: &Path) -> bool {
+    dir.join(MANIFEST_NAME).is_file() && matches!(manifest::load_any(dir), Ok(AnyManifest::Workspace(_)))
+}
+
+fn create_workspace(root: &Path, name: &str, options: &NewOptions) -> Result<()> {
+    let mut text = String::from("[workspace]\nmembers = []\n");
+    if let Some(compiler) = &options.compiler {
+        let _ = write!(text, "\n[build]\ncompiler = \"{compiler}\"\n");
+    }
+    write_new(&root.join(MANIFEST_NAME), &text)?;
+    write_new(&root.join(".clang-format"), CLANG_FORMAT)?;
+    update_gitignore(root)?;
+    init_git(root);
+    ui::status("Created", &format!("workspace `{name}`"));
+    eprintln!("\nNext:\n    cd {name}\n    kiln new <library> --lib\n    kiln new <program>");
     Ok(())
 }
 
@@ -211,8 +247,18 @@ pub fn init_project(cwd: &Path, name: Option<&str>, options: &NewOptions) -> Res
     if cwd.join(MANIFEST_NAME).exists() {
         bail!("{MANIFEST_NAME} already exists here");
     }
+    if options.workspace {
+        return create_workspace(cwd, &name, options);
+    }
     let dependencies = resolve_with(options)?;
-    write_project(cwd, &name, options, &dependencies)?;
+    let parent_workspace = cwd.parent().filter(|parent| is_workspace_root(parent));
+    write_project(cwd, &name, options, &dependencies, parent_workspace.is_some())?;
+    if let Some(workspace) = parent_workspace {
+        let folder = cwd.file_name().and_then(|folder| folder.to_str()).unwrap_or(&name);
+        if manifest::add_workspace_member(workspace, folder)? {
+            ui::status("Added", &format!("`{name}` to the workspace members"));
+        }
+    }
     ui::status("Created", &format!("{} `{name}`", options.describe()));
     Ok(())
 }
@@ -280,7 +326,13 @@ fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&RegistryEnt
     text
 }
 
-fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[(&RegistryEntry, String)]) -> Result<()> {
+fn write_project(
+    root: &Path,
+    name: &str,
+    options: &NewOptions,
+    dependencies: &[(&RegistryEntry, String)],
+    in_workspace: bool,
+) -> Result<()> {
     let manifest = manifest_text(name, options, dependencies);
     manifest::parse(&manifest).context("kiln generated an invalid kiln.toml")?;
     write_new(&root.join(MANIFEST_NAME), &manifest)?;
@@ -309,8 +361,10 @@ fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[
         }
     }
 
-    write_new(&root.join(".clang-format"), CLANG_FORMAT)?;
-    update_gitignore(root)?;
+    if !in_workspace {
+        write_new(&root.join(".clang-format"), CLANG_FORMAT)?;
+        update_gitignore(root)?;
+    }
     init_git(root);
     Ok(())
 }

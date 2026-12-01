@@ -194,12 +194,66 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn find_root(start: &Path) -> Result<PathBuf> {
-    start
-        .ancestors()
-        .find(|dir| dir.join(MANIFEST_NAME).is_file())
-        .map(Path::to_path_buf)
-        .with_context(|| format!("could not find {MANIFEST_NAME} here or in any parent folder, run `kiln new` or `kiln init` first"))
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceManifest {
+    pub workspace: Workspace,
+    #[serde(default)]
+    pub build: WorkspaceBuild,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Workspace {
+    #[serde(default)]
+    pub members: Vec<String>,
+    pub default_run: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceBuild {
+    pub compiler: Option<String>,
+}
+
+pub enum AnyManifest {
+    Package(Manifest),
+    Workspace(WorkspaceManifest),
+}
+
+pub fn load_any(root: &Path) -> Result<AnyManifest> {
+    let path = root.join(MANIFEST_NAME);
+    let text = fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
+    let invalid = || format!("invalid {}", path.display());
+    let table: toml::Table = toml::from_str(&text).with_context(invalid)?;
+    if !table.contains_key("workspace") {
+        return Ok(AnyManifest::Package(parse(&text).with_context(invalid)?));
+    }
+    if table.contains_key("package") {
+        bail!("{} has both [workspace] and [package], keep it to [workspace] and give each project its own member folder", path.display());
+    }
+    Ok(AnyManifest::Workspace(toml::from_str(&text).with_context(invalid)?))
+}
+
+pub fn add_workspace_member(workspace_root: &Path, member: &str) -> Result<bool> {
+    let (path, mut document) = read_document(workspace_root)?;
+    let workspace = document
+        .get_mut("workspace")
+        .and_then(|item| item.as_table_like_mut())
+        .with_context(|| format!("{} has no [workspace] table", path.display()))?;
+    if workspace.get("members").is_none() {
+        workspace.insert("members", toml_edit::value(toml_edit::Array::new()));
+    }
+    let members = workspace
+        .get_mut("members")
+        .and_then(|item| item.as_array_mut())
+        .with_context(|| format!("`members` in {} must be a list", path.display()))?;
+    if members.iter().any(|existing| existing.as_str() == Some(member)) {
+        return Ok(false);
+    }
+    members.push(member);
+    write_document(&path, &document)?;
+    Ok(true)
 }
 
 pub fn parse(text: &str) -> Result<Manifest> {
@@ -220,9 +274,10 @@ pub fn parse(text: &str) -> Result<Manifest> {
 }
 
 pub fn load(root: &Path) -> Result<Manifest> {
-    let path = root.join(MANIFEST_NAME);
-    let text = fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
-    parse(&text).with_context(|| format!("invalid {}", path.display()))
+    match load_any(root)? {
+        AnyManifest::Package(manifest) => Ok(manifest),
+        AnyManifest::Workspace(_) => bail!("{} is a workspace, not a project", root.join(MANIFEST_NAME).display()),
+    }
 }
 
 impl Manifest {

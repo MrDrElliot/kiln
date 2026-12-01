@@ -1,5 +1,6 @@
 use crate::fetch::{self, GitRef};
 use crate::manifest::{self, DependencySpec, Kind, Manifest, Source, MANIFEST_NAME};
+use crate::project::Member;
 use crate::registry;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
@@ -18,11 +19,15 @@ pub struct LocalLib {
     pub links: Vec<String>,
 }
 
+pub struct MemberLinks {
+    pub links: Vec<String>,
+    pub test_links: Vec<String>,
+}
+
 pub struct Graph {
     pub externals: Vec<ExternalDep>,
     pub local_libs: Vec<LocalLib>,
-    pub root_links: Vec<String>,
-    pub test_links: Vec<String>,
+    pub members: Vec<MemberLinks>,
 }
 
 pub fn canonical(path: &Path) -> Result<PathBuf> {
@@ -34,12 +39,23 @@ pub fn canonical(path: &Path) -> Result<PathBuf> {
     }
 }
 
-pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Graph> {
+pub fn resolve(members: &[Member]) -> Result<Graph> {
     let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new() };
-    let mut visiting = vec![canonical(root)?];
-    let root_links = resolver.resolve_dependencies(root, manifest, &manifest.dependencies, &mut visiting)?;
-    let test_links = resolver.resolve_dependencies(root, manifest, &manifest.dev_dependencies, &mut visiting)?;
-    Ok(Graph { externals: resolver.externals, local_libs: resolver.local_libs, root_links, test_links })
+    let mut member_links = Vec::new();
+    for member in members {
+        let manifest = &member.manifest;
+        let mut visiting = Vec::new();
+        let links = match manifest.package.kind {
+            Kind::Lib => resolver.add_local(&member.root, &mut visiting)?,
+            Kind::Bin => {
+                visiting.push(member.root.clone());
+                resolver.resolve_dependencies(&member.root, manifest, &manifest.dependencies, &mut visiting)?
+            }
+        };
+        let test_links = resolver.resolve_dependencies(&member.root, manifest, &manifest.dev_dependencies, &mut visiting)?;
+        member_links.push(MemberLinks { links, test_links });
+    }
+    Ok(Graph { externals: resolver.externals, local_libs: resolver.local_libs, members: member_links })
 }
 
 pub fn check_dependency(root: &Path, manifest: &Manifest, name: &str) -> Result<()> {

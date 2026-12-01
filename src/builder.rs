@@ -1,6 +1,7 @@
 use crate::cmake_gen::{self, TestLayout};
-use crate::manifest::{Kind, Manifest};
+use crate::manifest::Kind;
 use crate::msvc;
+use crate::project::{Member, Project};
 use crate::resolve;
 use crate::toolchain::{self, Toolchain};
 use crate::ui;
@@ -39,6 +40,8 @@ pub struct BuildOptions {
     pub release: bool,
     #[arg(long, help = "Compiler or toolchain to use for this build instead of the one in kiln.toml")]
     pub compiler: Option<String>,
+    #[arg(short, long, help = "Only this project of the workspace")]
+    pub package: Option<String>,
 }
 
 impl BuildOptions {
@@ -79,20 +82,29 @@ fn with_environment<'a>(command: &'a mut Command, environment: &[(String, String
     command.envs(environment.iter().map(|(key, value)| (key.as_str(), value.as_str())))
 }
 
-pub fn executable_path(binary_dir: &Path, manifest: &Manifest) -> PathBuf {
-    binary_dir.join(format!("{}{}", manifest.package.name, std::env::consts::EXE_SUFFIX))
+pub fn executable_path(binary_dir: &Path, member: &Member) -> PathBuf {
+    binary_dir.join(format!("{}{}", member.name(), std::env::consts::EXE_SUFFIX))
 }
 
-pub fn test_executable_path(binary_dir: &Path, test: &Path) -> PathBuf {
-    binary_dir.join("tests").join(format!("{}{}", cmake_gen::test_name(test), std::env::consts::EXE_SUFFIX))
+pub fn test_executable_path(binary_dir: &Path, member: &Member, test: &Path) -> PathBuf {
+    let folder: String = member.name().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    binary_dir.join("tests").join(folder).join(format!("{}{}", cmake_gen::test_name(test), std::env::consts::EXE_SUFFIX))
 }
 
-fn check_test_names(layout: &TestLayout) -> Result<()> {
+fn check_member(member: &Member, layout: &TestLayout) -> Result<()> {
+    if member.manifest.package.kind == Kind::Bin && !cmake_gen::has_sources(&member.root.join("src")) {
+        bail!("there are no .c or .cpp files in {}", member.root.join("src").display());
+    }
+    if let Some(pch) = &member.manifest.build.pch {
+        if !member.root.join(pch).is_file() {
+            bail!("the precompiled header {pch} set in [build] of `{}` does not exist", member.name());
+        }
+    }
     let mut seen = HashSet::new();
     for test in &layout.tests {
         let name = cmake_gen::test_name(test);
         if !seen.insert(name.clone()) {
-            bail!("two files in tests/ are named `{name}`, rename one so each test program has its own name");
+            bail!("two files in {} are named `{name}`, rename one so each test program has its own name", member.root.join("tests").display());
         }
     }
     Ok(())
@@ -110,33 +122,57 @@ fn binary_dir_for(target_dir: &Path, options: &BuildOptions) -> PathBuf {
     }
 }
 
-pub fn build(root: &Path, manifest: &Manifest, options: &BuildOptions, goal: Goal) -> Result<PathBuf> {
+fn build_targets(project: &Project, selection: &[usize], layouts: &[TestLayout], goal: Goal) -> Result<Vec<String>> {
+    match goal {
+        Goal::Program if project.covers_everything(selection) => Ok(Vec::new()),
+        Goal::Program => Ok(selection.iter().map(|index| project.members[*index].name().to_owned()).collect()),
+        Goal::Tests => {
+            let with_tests: Vec<usize> = selection.iter().copied().filter(|index| !layouts[*index].tests.is_empty()).collect();
+            if with_tests.is_empty() {
+                let folder = match selection {
+                    [only] => project.members[*only].root.join("tests").display().to_string(),
+                    _ => "a project's tests folder".to_owned(),
+                };
+                bail!("there are no tests, add .cpp files to {folder} and each one becomes a test program");
+            }
+            if project.covers_everything(selection) {
+                return Ok(vec!["kiln_tests".to_owned()]);
+            }
+            Ok(with_tests.iter().map(|index| cmake_gen::tests_target(project.members[*index].name())).collect())
+        }
+    }
+}
+
+pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goal: Goal) -> Result<PathBuf> {
     let started = Instant::now();
     let profile = options.profile();
     require_tool("cmake", "`winget install Kitware.CMake` or your package manager")?;
     require_tool("ninja", "`winget install Ninja-build.Ninja` or your package manager")?;
-    if manifest.package.kind == Kind::Bin && !cmake_gen::has_sources(&root.join("src")) {
-        bail!("there are no .c or .cpp files in {}", root.join("src").display());
+    let layouts: Vec<TestLayout> = project.members.iter().map(|member| cmake_gen::test_layout(&member.root)).collect();
+    for (member, layout) in project.members.iter().zip(&layouts) {
+        check_member(member, layout)?;
     }
-    if let Some(pch) = &manifest.build.pch {
-        if !root.join(pch).is_file() {
-            bail!("the precompiled header {pch} set in [build] does not exist");
+    if project.is_workspace {
+        for member in &project.members {
+            let own = member.manifest.build.compiler.as_deref();
+            if own.is_some() && own != project.compiler.as_deref() {
+                ui::warn(&format!(
+                    "the compiler set in `{}` is ignored, a workspace builds with the compiler in its own kiln.toml",
+                    member.name()
+                ));
+            }
         }
     }
-    let layout = cmake_gen::test_layout(root);
-    check_test_names(&layout)?;
-    if goal == Goal::Tests && layout.tests.is_empty() {
-        bail!("there are no tests, add .cpp files to {} and each one becomes a test program", root.join("tests").display());
-    }
+    let targets = build_targets(project, selection, &layouts, goal)?;
 
-    let graph = resolve::resolve(root, manifest)?;
-    let target_dir = root.join("target");
+    let graph = resolve::resolve(&project.members)?;
+    let target_dir = project.root.join("target");
     let source_dir = target_dir.join("kiln");
-    write_if_changed(&source_dir.join("CMakeLists.txt"), &cmake_gen::generate(root, manifest, &graph, &layout))?;
+    write_if_changed(&source_dir.join("CMakeLists.txt"), &cmake_gen::generate(project, &graph, &layouts))?;
 
     let binary_dir = binary_dir_for(&target_dir, options);
-    let shown_dir = binary_dir.strip_prefix(root).unwrap_or(&binary_dir).to_string_lossy().replace('\\', "/");
-    let toolchain = Toolchain::select(options.compiler.as_deref(), manifest)?;
+    let shown_dir = binary_dir.strip_prefix(&project.root).unwrap_or(&binary_dir).to_string_lossy().replace('\\', "/");
+    let toolchain = Toolchain::select(options.compiler.as_deref(), project.compiler.as_deref())?;
     let stamp = toolchain.stamp();
     let stamp_path = binary_dir.join("kiln-toolchain.txt");
     if binary_dir.join("build.ninja").is_file() && fs::read_to_string(&stamp_path).ok().as_deref() != Some(stamp.as_str()) {
@@ -150,8 +186,14 @@ pub fn build(root: &Path, manifest: &Manifest, options: &BuildOptions, goal: Goa
         Vec::new()
     };
 
+    let names: Vec<&str> = selection.iter().map(|index| project.members[*index].name()).collect();
+    let described = match selection {
+        _ if project.covers_everything(selection) && project.is_workspace => format!("workspace ({})", names.join(", ")),
+        [only] => format!("{} v{}", project.members[*only].name(), project.members[*only].manifest.package.version),
+        _ => names.join(", "),
+    };
     if !binary_dir.join("build.ninja").is_file() {
-        ui::status("Configuring", &format!("{} ({}, {})", manifest.package.name, profile.dir_name(), toolchain.name));
+        ui::status("Configuring", &format!("{described} ({}, {})", profile.dir_name(), toolchain.name));
         let mut command = Command::new("cmake");
         command
             .arg("-S")
@@ -171,22 +213,22 @@ pub fn build(root: &Path, manifest: &Manifest, options: &BuildOptions, goal: Goa
     }
 
     let what = match goal {
-        Goal::Program => format!("{} v{}", manifest.package.name, manifest.package.version),
-        Goal::Tests => format!("{} v{} tests", manifest.package.name, manifest.package.version),
+        Goal::Program => described.clone(),
+        Goal::Tests => format!("{described} tests"),
     };
     ui::status("Compiling", &what);
     let mut command = Command::new("cmake");
     command.arg("--build").arg(&binary_dir);
-    if goal == Goal::Tests {
-        command.args(["--target", "kiln_tests"]);
+    if !targets.is_empty() {
+        command.arg("--target").args(&targets);
     }
     let status = with_environment(&mut command, &environment).status().context("failed to run cmake --build")?;
     if !status.success() {
-        bail!("could not compile `{}`", manifest.package.name);
+        bail!("could not compile {described}");
     }
 
     if let Ok(contents) = fs::read_to_string(binary_dir.join("compile_commands.json")) {
-        write_if_changed(&root.join("compile_commands.json"), &contents)?;
+        write_if_changed(&project.root.join("compile_commands.json"), &contents)?;
     }
     ui::status("Finished", &format!("{shown_dir} in {:.1}s", started.elapsed().as_secs_f32()));
     Ok(binary_dir)
