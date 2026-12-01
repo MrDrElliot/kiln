@@ -152,6 +152,32 @@ emu/
 - Inside a member folder the same commands only build and test that member, and `-p <name>` picks a member from anywhere.
 - Every member builds into the workspace's `target/`, so a library like raylib is compiled once for all of them, and `compile_commands.json` sits at the root where clangd finds it from any member.
 - The compiler comes from `[build] compiler` in the workspace's `kiln.toml` (or `--compiler`), since everything is one build. Other settings such as `std`, `warnings`, `defines` and `pch` stay per member.
+- `members` can use globs, so `members = ["modules/*", "apps/*"]` picks up every folder there with a `kiln.toml`.
+- A member depends on another with `core = { workspace = true }`, and `kiln add core` writes that for you when `core` is a library in the workspace.
+
+### Projects on top of a shared workspace
+
+Big codebases often have one engine or framework and several projects built on it. Rather than copying the engine into each project, or building every project inside the engine's tree, a project's workspace can extend the engine's:
+
+```
+engine/
+  kiln.toml          [workspace] members = ["modules/*", "apps/*"]
+  modules/core/      shared library
+  modules/editor/    shared library, required-features = ["editor"]
+  apps/launcher/
+game/
+  kiln.toml          [workspace] extends = "../engine", members = ["game"]
+  game/kiln.toml     core = { workspace = true }
+```
+
+- The game sees the engine's members as its own, so `{ workspace = true }` works for them, and it inherits the engine's profiles, features, layering rules and compiler. Anything the game defines with the same name wins.
+- Everything builds in the engine's `target/`, so the engine is compiled once and shared by every project that extends it. Building a second game only compiles that game's own files.
+- Each project keeps its own output folder (`game/target/<profile>/` by default), and kiln copies the engine's DLLs there so the game runs on its own.
+- `kiln build` in the game builds the game and what it uses, not every engine member, and `kiln run` runs the game's program. Building in `engine/` still covers the engine alone.
+- A build that turns features on or off compared to its profile's defaults gets its own build folder, such as `target/debug+editor`, so switching between an editor and a game build never recompiles the engine.
+- `kiln clean` in the game deletes only the game's `target/`. The shared build in the engine stays for the other projects.
+
+Only one level of `extends` is allowed, which keeps the picture simple: a shared base and the projects that use it.
 
 ## Profiles, features and larger projects
 
@@ -263,12 +289,26 @@ Everything under `[build]`, all optional:
 | `unity`, `unity-batch` | Unity builds, and how many files go into each batch (default 16). |
 | `rtti`, `exceptions` | `false` turns them off. |
 | `warnings` | `false` turns off `-Wall -Wextra` and `/W4`. |
+| `warnings-as-errors`, `disabled-warnings` | Warnings by name, translated for each compiler. See below. |
+| `msvc`, `gcc`, `clang` | `defines`, `public-defines`, `flags`, `link-flags`, `libs` and the two warning lists for one compiler only, such as `[build.msvc] flags = ["/bigobj"]`. |
 | `export-macro` | Rename or turn off the `<NAME>_API` macro. |
 | `files."Name.cpp"` | `flags` for one file, or `unity = false` to keep it out of unity batches. The key can be a file name, a path or a glob. |
 | `windows`, `linux`, `macos` | Settings that only apply on that platform, such as `[build.windows] sources = ["src/win32_*.c"]`. |
 | `when.<feature>`, `without.<feature>` | Settings that apply while a feature is on, or off. |
 
 Dependencies take `private = true` (not passed on to users), `feature = "x"` and `platform = "windows"`.
+
+### Warnings by name
+
+Rather than keeping `/we4456` and `-Werror=shadow` in sync by hand, name the warning once:
+
+```toml
+[build]
+warnings-as-errors = ["shadow", "return-type"]
+disabled-warnings = ["unused-parameter"]
+```
+
+kiln turns each name into the right flags for MSVC, GCC and clang, and only for the project that sets it. The names are `shadow`, `unused-variable`, `unused-parameter`, `unused-function`, `return-type`, `format`, `conversion`, `sign-compare`, `uninitialized`, `switch`, `implicit-fallthrough`, `unreachable-code`, `parentheses`, `deprecated`, `missing-field-initializers`, `reorder`, `non-virtual-dtor` and `overloaded-virtual`. `warnings-as-errors = ["all"]` makes every warning an error. Anything else is still possible with `flags` under `[build.msvc]`, `[build.gcc]` or `[build.clang]`.
 
 ### Code generation
 

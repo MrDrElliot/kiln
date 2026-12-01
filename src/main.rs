@@ -17,6 +17,7 @@ mod sources;
 mod toolchain;
 mod tui;
 mod ui;
+mod warnings;
 
 use anyhow::Result;
 use builder::BuildOptions;

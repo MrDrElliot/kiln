@@ -51,7 +51,8 @@ pub fn missing_features<'a>(manifest: &'a Manifest, features: &BTreeSet<String>)
 }
 
 pub fn resolve(members: &[Member], active: &[bool], features: &BTreeSet<String>) -> Result<Graph> {
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features };
+    let workspace: BTreeMap<String, PathBuf> = members.iter().map(|member| (member.name().to_owned(), member.root.clone())).collect();
+    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features, workspace: &workspace };
     let mut member_links = Vec::new();
     for (member, is_active) in members.iter().zip(active) {
         if !is_active {
@@ -77,7 +78,11 @@ pub fn check_dependency(root: &Path, manifest: &Manifest, name: &str) -> Result<
         .find_dependency(name)
         .with_context(|| format!("`{name}` is not a dependency of `{}`", manifest.package.name))?;
     let all_features = BTreeSet::new();
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features: &all_features };
+    if matches!(spec.source()?, Source::Workspace) {
+        return Ok(());
+    }
+    let no_workspace = BTreeMap::new();
+    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features: &all_features, workspace: &no_workspace };
     let mut visiting = vec![canonical(root)?];
     resolver.resolve_one(root, name, spec, &mut visiting)?;
     Ok(())
@@ -125,6 +130,7 @@ struct Resolver<'a> {
     externals: Vec<ExternalDep>,
     local_libs: Vec<LocalLib>,
     features: &'a BTreeSet<String>,
+    workspace: &'a BTreeMap<String, PathBuf>,
 }
 
 fn registry_checkout(entry: &registry::RegistryEntry, version: &str) -> Result<PathBuf> {
@@ -217,6 +223,13 @@ impl Resolver<'_> {
                     targets: targets_or_name(spec, name),
                     options: spec.options(),
                 })
+            }
+            Source::Workspace => {
+                let Some(root) = self.workspace.get(name).cloned() else {
+                    let known: Vec<&str> = self.workspace.keys().map(String::as_str).collect();
+                    bail!("`{name}` uses `workspace = true`, but no project in the workspace is named that ({})", known.join(", "));
+                };
+                self.add_local(&root, true, visiting)
             }
             Source::Path { path } => {
                 let dir = canonical(&base.join(path))?;

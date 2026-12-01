@@ -1,5 +1,6 @@
 use crate::manifest::{self, AnyManifest, FeatureDef, ForbidRule, Kind, Manifest, PostBuildStep, ProfileDef, WorkspaceManifest, MANIFEST_NAME};
 use crate::resolve::canonical;
+use crate::sources;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct Member {
     pub root: PathBuf,
     pub manifest: Manifest,
+    pub inherited: bool,
 }
 
 impl Member {
@@ -28,6 +30,8 @@ pub struct Project {
     pub forbid: Vec<ForbidRule>,
     pub output_dir: Option<String>,
     pub post_build: Vec<PostBuildStep>,
+    pub base_root: Option<PathBuf>,
+    pub base_output_dir: Option<String>,
     default_run: Option<String>,
 }
 
@@ -74,7 +78,7 @@ impl Project {
         Project {
             root: root.clone(),
             is_workspace: false,
-            members: vec![Member { root, manifest }],
+            members: vec![Member { root, manifest, inherited: false }],
             current: Some(0),
             compiler,
             profiles,
@@ -82,6 +86,8 @@ impl Project {
             forbid: Vec::new(),
             output_dir,
             post_build: Vec::new(),
+            base_root: None,
+            base_output_dir: None,
             default_run: None,
         }
     }
@@ -89,31 +95,70 @@ impl Project {
     fn workspace(dir: &Path, workspace: WorkspaceManifest) -> Result<Self> {
         let root = canonical(dir)?;
         let mut members: Vec<Member> = Vec::new();
-        for entry in &workspace.workspace.members {
-            let context = || format!("workspace member `{entry}`");
-            let member_root = canonical(&root.join(entry)).with_context(context)?;
-            let manifest = manifest::load(&member_root).with_context(context)?;
-            if members.iter().any(|member| member.name() == manifest.package.name) {
-                bail!("two workspace members are named `{}`, every member needs its own name", manifest.package.name);
+        let mut profiles = BTreeMap::new();
+        let mut features = BTreeMap::new();
+        let mut forbid = Vec::new();
+        let mut compiler = None;
+        let mut base_root = None;
+        let mut base_output_dir = None;
+        if let Some(extends) = &workspace.workspace.extends {
+            let base_dir = canonical(&root.join(extends)).with_context(|| format!("`extends = \"{extends}\"`"))?;
+            let AnyManifest::Workspace(base_manifest) = manifest::load_any(&base_dir)? else {
+                bail!("`extends = \"{extends}\"` must name a workspace folder, {} holds a single project", base_dir.display());
+            };
+            if base_manifest.workspace.extends.is_some() {
+                bail!("{} extends another workspace itself, kiln supports one level of `extends`", base_dir.display());
             }
-            members.push(Member { root: member_root, manifest });
+            let base = Self::workspace(&base_dir, base_manifest)?;
+            members.extend(base.members.into_iter().map(|member| Member { inherited: true, ..member }));
+            profiles = base.profiles;
+            features = base.features;
+            forbid = base.forbid;
+            compiler = base.compiler;
+            base_output_dir = base.output_dir;
+            base_root = Some(base.root);
         }
-        if members.is_empty() {
+        let mut own = 0;
+        for entry in &workspace.workspace.members {
+            for member_root in expand_member(&root, entry)? {
+                let manifest = manifest::load(&member_root).with_context(|| format!("workspace member `{entry}`"))?;
+                if let Some(existing) = members.iter().find(|member| member.name() == manifest.package.name) {
+                    let origin = if existing.inherited { " (one comes from the workspace this extends)" } else { "" };
+                    bail!("two workspace members are named `{}`{origin}, every member needs its own name", manifest.package.name);
+                }
+                members.push(Member { root: member_root, manifest, inherited: false });
+                own += 1;
+            }
+        }
+        if own == 0 && base_root.is_none() {
             bail!("the workspace in {} has no members yet, create one there with `kiln new <name>`", root.display());
         }
+        profiles.extend(workspace.profile);
+        features.extend(workspace.features);
+        forbid.extend(workspace.workspace.forbid);
         Ok(Project {
             root,
             is_workspace: true,
             members,
             current: None,
-            compiler: workspace.build.compiler,
-            profiles: workspace.profile,
-            features: workspace.features,
-            forbid: workspace.workspace.forbid,
+            compiler: workspace.build.compiler.or(compiler),
+            profiles,
+            features,
+            forbid,
             output_dir: workspace.output.dir,
             post_build: workspace.post_build,
+            base_root,
+            base_output_dir,
             default_run: workspace.workspace.default_run,
         })
+    }
+
+    pub fn build_root(&self) -> &Path {
+        self.base_root.as_deref().unwrap_or(&self.root)
+    }
+
+    pub fn own_members(&self) -> impl Iterator<Item = (usize, &Member)> {
+        self.members.iter().enumerate().filter(|(_, member)| !member.inherited)
     }
 
     pub fn check_feature_names(&self, manifest: &Manifest) -> Result<()> {
@@ -156,7 +201,7 @@ impl Project {
         }
         Ok(match self.current {
             Some(index) => vec![index],
-            None => (0..self.members.len()).collect(),
+            None => self.own_members().map(|(index, _)| index).collect(),
         })
     }
 
@@ -188,7 +233,7 @@ impl Project {
         if let Some(name) = &self.default_run {
             return self.runnable(Some(name));
         }
-        let programs: Vec<usize> = (0..self.members.len()).filter(|index| is_program(*index)).collect();
+        let programs: Vec<usize> = self.own_members().map(|(index, _)| index).filter(|index| is_program(*index)).collect();
         match programs.as_slice() {
             [only] => Ok(*only),
             [] => bail!("no project in this workspace is a program, so there is nothing to run"),
@@ -201,4 +246,21 @@ impl Project {
             }
         }
     }
+}
+
+fn expand_member(root: &Path, entry: &str) -> Result<Vec<PathBuf>> {
+    if !entry.contains(['*', '?', '[']) {
+        return Ok(vec![canonical(&root.join(entry)).with_context(|| format!("workspace member `{entry}`"))?]);
+    }
+    let mut found: Vec<PathBuf> = sources::files_under(root)
+        .into_iter()
+        .filter(|file| file.file_name().is_some_and(|name| name == MANIFEST_NAME))
+        .filter_map(|file| file.parent().map(Path::to_path_buf))
+        .filter(|dir| dir != root && sources::glob_match(entry, &sources::relative(root, dir)))
+        .collect();
+    found.sort();
+    if found.is_empty() {
+        bail!("the workspace member pattern `{entry}` matches no folder with a {MANIFEST_NAME}");
+    }
+    Ok(found)
 }

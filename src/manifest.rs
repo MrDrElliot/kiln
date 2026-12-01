@@ -152,9 +152,16 @@ pub struct BuildSettings {
     pub export_macro: Option<ExportMacro>,
     #[serde(default)]
     pub files: BTreeMap<String, FileSettings>,
+    #[serde(default)]
+    pub warnings_as_errors: Vec<String>,
+    #[serde(default)]
+    pub disabled_warnings: Vec<String>,
     pub windows: Option<Box<BuildSettings>>,
     pub linux: Option<Box<BuildSettings>>,
     pub macos: Option<Box<BuildSettings>>,
+    pub msvc: Option<CompilerSettings>,
+    pub gcc: Option<CompilerSettings>,
+    pub clang: Option<CompilerSettings>,
     #[serde(default)]
     pub when: BTreeMap<String, BuildSettings>,
     #[serde(default)]
@@ -212,6 +219,13 @@ impl BuildSettings {
         self.runtime_files.extend(overlay.runtime_files);
         self.optional_runtime_files.extend(overlay.optional_runtime_files);
         self.delay_load.extend(overlay.delay_load);
+        self.warnings_as_errors.extend(overlay.warnings_as_errors);
+        self.disabled_warnings.extend(overlay.disabled_warnings);
+        for (target, value) in [(&mut self.msvc, overlay.msvc), (&mut self.gcc, overlay.gcc), (&mut self.clang, overlay.clang)] {
+            if let Some(value) = value {
+                target.get_or_insert_with(CompilerSettings::default).merge(value);
+            }
+        }
         for (file, settings) in overlay.files {
             let entry = self.files.entry(file).or_default();
             entry.flags.extend(settings.flags);
@@ -223,6 +237,28 @@ impl BuildSettings {
         for (feature, settings) in overlay.without {
             self.without.entry(feature).or_default().merge(settings);
         }
+    }
+
+    pub fn compilers(&self) -> [(&'static str, Option<&CompilerSettings>); 3] {
+        [("msvc", self.msvc.as_ref()), ("gcc", self.gcc.as_ref()), ("clang", self.clang.as_ref())]
+    }
+
+    fn validate_warnings(&self) -> Result<()> {
+        crate::warnings::validate(&self.warnings_as_errors, "warnings-as-errors", true)?;
+        crate::warnings::validate(&self.disabled_warnings, "disabled-warnings", false)?;
+        for (name, settings) in self.compilers() {
+            if let Some(settings) = settings {
+                crate::warnings::validate(&settings.warnings_as_errors, &format!("[build.{name}] warnings-as-errors"), true)?;
+                crate::warnings::validate(&settings.disabled_warnings, &format!("[build.{name}] disabled-warnings"), false)?;
+            }
+        }
+        for overlay in [&self.windows, &self.linux, &self.macos].into_iter().flatten() {
+            overlay.validate_warnings()?;
+        }
+        for overlay in self.when.values().chain(self.without.values()) {
+            overlay.validate_warnings()?;
+        }
+        Ok(())
     }
 
     pub fn feature_names(&self) -> impl Iterator<Item = &String> {
@@ -248,6 +284,37 @@ impl BuildSettings {
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CompilerSettings {
+    #[serde(default)]
+    pub defines: Vec<String>,
+    #[serde(default)]
+    pub public_defines: Vec<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub link_flags: Vec<String>,
+    #[serde(default)]
+    pub libs: Vec<String>,
+    #[serde(default)]
+    pub warnings_as_errors: Vec<String>,
+    #[serde(default)]
+    pub disabled_warnings: Vec<String>,
+}
+
+impl CompilerSettings {
+    fn merge(&mut self, overlay: CompilerSettings) {
+        self.defines.extend(overlay.defines);
+        self.public_defines.extend(overlay.public_defines);
+        self.flags.extend(overlay.flags);
+        self.link_flags.extend(overlay.link_flags);
+        self.libs.extend(overlay.libs);
+        self.warnings_as_errors.extend(overlay.warnings_as_errors);
+        self.disabled_warnings.extend(overlay.disabled_warnings);
     }
 }
 
@@ -347,6 +414,8 @@ pub struct DetailedDependency {
     pub platform: Option<String>,
     #[serde(default)]
     pub private: bool,
+    #[serde(default)]
+    pub workspace: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -372,6 +441,7 @@ pub enum Source<'a> {
     Registry { version: &'a str },
     Git { url: &'a str, reference: GitRef, subdir: Option<&'a str> },
     Path { path: &'a str },
+    Workspace,
 }
 
 impl DependencySpec {
@@ -387,6 +457,12 @@ impl DependencySpec {
             DependencySpec::Version(version) => return Ok(Source::Registry { version }),
             DependencySpec::Detailed(detail) => detail,
         };
+        if detail.workspace {
+            if detail.version.is_some() || detail.git.is_some() || detail.path.is_some() {
+                bail!("`workspace = true` finds the project by name, so leave out `version`, `git` and `path`");
+            }
+            return Ok(Source::Workspace);
+        }
         match (&detail.version, &detail.git, &detail.path) {
             (Some(version), None, None) => Ok(Source::Registry { version }),
             (None, Some(url), None) => {
@@ -473,6 +549,7 @@ pub struct ForbidRule {
 pub struct Workspace {
     #[serde(default)]
     pub members: Vec<String>,
+    pub extends: Option<String>,
     pub default_run: Option<String>,
     #[serde(default)]
     pub forbid: Vec<ForbidRule>,
@@ -573,6 +650,7 @@ pub fn parse(text: &str) -> Result<Manifest> {
     }
     validate_post_build(&manifest.post_build)?;
     validate_profiles_and_features(&manifest.profile, &manifest.features)?;
+    manifest.build.validate_warnings()?;
     manifest.build.apply_platform(current_platform());
     Ok(manifest)
 }

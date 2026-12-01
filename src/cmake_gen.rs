@@ -114,6 +114,7 @@ pub struct Plan<'a> {
     pub feature_defines: &'a [String],
     pub output_suffix: &'a str,
     pub output_dir: &'a Path,
+    pub unit_outputs: &'a BTreeMap<PathBuf, PathBuf>,
     pub generated: &'a BTreeMap<PathBuf, Generated>,
 }
 
@@ -257,12 +258,67 @@ fn emit_links(out: &mut String, target: &str, links: &[Link], public_scope: &str
     }
 }
 
+fn compiler_condition(compiler: &str) -> &'static str {
+    match compiler {
+        "msvc" => "$<CXX_COMPILER_ID:MSVC>",
+        "gcc" => "$<CXX_COMPILER_ID:GNU>",
+        _ => "$<CXX_COMPILER_ID:Clang,AppleClang>",
+    }
+}
+
+fn conditional(condition: &str, items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            let safe = item.replace('>', "$<ANGLE-R>").replace(',', "$<COMMA>").replace(';', "$<SEMICOLON>");
+            format!("\"$<{condition}:{}>\"", safe.replace('\\', "\\\\").replace('"', "\\\""))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn emit_conditional(out: &mut String, command: &str, target: &str, scope: &str, condition: &str, items: &[String]) {
+    if !items.is_empty() {
+        let _ = writeln!(out, "{command}({target} {scope} {})", conditional(condition, items));
+    }
+}
+
+fn emit_warning_flags(out: &mut String, target: &str, as_errors: &[String], disabled: &[String], only: Option<&str>) {
+    let flags = crate::warnings::flags(as_errors, disabled);
+    let gnu = match only {
+        Some(compiler) => compiler_condition(compiler).to_owned(),
+        None => "$<NOT:$<CXX_COMPILER_ID:MSVC>>".to_owned(),
+    };
+    if only.is_none() || only == Some("msvc") {
+        emit_conditional(out, "target_compile_options", target, "PRIVATE", "$<CXX_COMPILER_ID:MSVC>", &flags.msvc);
+    }
+    if only != Some("msvc") {
+        emit_conditional(out, "target_compile_options", target, "PRIVATE", &gnu, &flags.gnu);
+        emit_conditional(out, "target_compile_options", target, "PRIVATE", &format!("$<AND:{gnu},$<COMPILE_LANGUAGE:CXX>>"), &flags.gnu_cxx);
+    }
+}
+
+fn emit_compiler_link_flags(out: &mut String, target: &str, unit: &Unit<'_>) {
+    for (compiler, settings) in unit.manifest.build.compilers() {
+        if let Some(settings) = settings {
+            emit_conditional(out, "target_link_options", target, "PRIVATE", compiler_condition(compiler), &settings.link_flags);
+        }
+    }
+}
+
 fn emit_usage(out: &mut String, target: &str, scope: &str, unit: &Unit<'_>) {
     let manifest = unit.manifest;
     let build = &manifest.build;
     let _ = writeln!(out, "target_compile_features({target} {scope} {})", std_feature(&manifest.package));
     if manifest.package.reflection {
         let _ = writeln!(out, "target_compile_options({target} {scope} \"$<$<COMPILE_LANGUAGE:CXX>:-freflection>\")");
+    }
+    for (compiler, settings) in build.compilers() {
+        if let Some(settings) = settings {
+            let condition = compiler_condition(compiler);
+            emit_conditional(out, "target_compile_definitions", target, scope, condition, &settings.public_defines);
+            emit_conditional(out, "target_link_libraries", target, scope, condition, &settings.libs);
+        }
     }
     if !build.public_defines.is_empty() {
         let _ = writeln!(out, "target_compile_definitions({target} {scope} {})", join_quoted(&build.public_defines));
@@ -314,6 +370,15 @@ fn emit_compile_settings(out: &mut String, plan: &Plan<'_>, target: &str, unit: 
     }
     if !build.flags.is_empty() {
         let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&build.flags));
+    }
+    emit_warning_flags(out, target, &build.warnings_as_errors, &build.disabled_warnings, None);
+    for (compiler, settings) in build.compilers() {
+        if let Some(settings) = settings {
+            let condition = compiler_condition(compiler);
+            emit_conditional(out, "target_compile_definitions", target, "PRIVATE", condition, &settings.defines);
+            emit_conditional(out, "target_compile_options", target, "PRIVATE", condition, &settings.flags);
+            emit_warning_flags(out, target, &settings.warnings_as_errors, &settings.disabled_warnings, Some(compiler));
+        }
     }
     if let Some(pch) = &build.pch {
         let header = forward(&root.join(pch)).replace('"', "\\\"");
@@ -439,12 +504,20 @@ fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<(S
     emit_compile_settings(out, plan, name, unit, &sources)?;
     if binary == "SHARED" {
         emit_output_name(out, plan, name);
+        emit_unit_output(out, plan, name, unit.root);
         let _ = writeln!(out, "if(WIN32)\n  set_target_properties({name} PROPERTIES PREFIX \"\")\nendif()");
         if !build.link_flags.is_empty() {
             let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
         }
+        emit_compiler_link_flags(out, name, unit);
     }
     Ok((name.clone(), true))
+}
+
+fn emit_unit_output(out: &mut String, plan: &Plan<'_>, target: &str, root: &Path) {
+    if let Some(dir) = plan.unit_outputs.get(root) {
+        let _ = writeln!(out, "set_target_properties({target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY {0} LIBRARY_OUTPUT_DIRECTORY {0})", quote_path(dir));
+    }
 }
 
 fn emit_output_name(out: &mut String, plan: &Plan<'_>, target: &str) {
@@ -525,9 +598,11 @@ fn emit_program(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>, shared: bool
     }
     emit_compile_settings(out, plan, name, unit, &sources)?;
     emit_output_name(out, plan, name);
+    emit_unit_output(out, plan, name, unit.root);
     if !build.link_flags.is_empty() {
         let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
     }
+    emit_compiler_link_flags(out, name, unit);
     emit_static_link(out, name, manifest.package.lang, shared);
     if shared {
         emit_stdcxx_exp(out, name, manifest.package.lang);
@@ -558,6 +633,7 @@ fn emit_tests(
         out.push('\n');
         let _ = writeln!(out, "add_executable({target} EXCLUDE_FROM_ALL {})", listed.join(" "));
         let _ = writeln!(out, "set_target_properties({target} PROPERTIES OUTPUT_NAME {})", quote(&test_output_name(member, test)));
+        emit_unit_output(out, plan, &target, root);
         let _ = writeln!(
             out,
             "target_include_directories({target} PRIVATE {} {})",
@@ -579,6 +655,12 @@ fn emit_tests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wraps_compiler_specific_items_safely() {
+        let text = conditional("$<CXX_COMPILER_ID:GNU>", &["-Wl,--as-needed".to_owned(), "/bigobj".to_owned()]);
+        assert_eq!(text, "\"$<$<CXX_COMPILER_ID:GNU>:-Wl$<COMMA>--as-needed>\" \"$<$<CXX_COMPILER_ID:GNU>:/bigobj>\"");
+    }
 
     #[test]
     fn quotes_paths_and_specials() {

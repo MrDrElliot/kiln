@@ -67,8 +67,23 @@ fn string_array(items: &[String]) -> toml_edit::Value {
 }
 
 pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
-    let root = member_root(cwd)?;
+    let project = Project::locate(cwd)?;
+    let root = project.current_member()?.root.clone();
     let (name, requested) = split_spec(&args.package);
+
+    let workspace_library = project
+        .members
+        .iter()
+        .find(|member| member.name() == name && member.root != root && member.manifest.package.kind.is_library());
+    if let (Some(member), None, None, None) = (workspace_library, &args.git, &args.path, requested) {
+        let mut table = toml_edit::InlineTable::new();
+        table.insert("workspace", true.into());
+        let section = if args.dev { DEV_DEPENDENCIES } else { DEPENDENCIES };
+        manifest::set_dependency(&root, section, member.name(), toml_edit::Item::Value(table.into()))?;
+        let origin = if member.inherited { ", from the workspace this extends" } else { "" };
+        ui::status("Added", &format!("{} (workspace project{origin}){}", member.name(), section_note(section)));
+        return Ok(());
+    }
 
     if args.git.is_none() && args.path.is_none() {
         let (entry, version) = resolve_registry_version(name, requested)?;
@@ -425,7 +440,8 @@ pub fn info(cwd: &Path, options: &BuildOptions) -> Result<()> {
         };
         let missing = resolve::missing_features(&member.manifest, &features.active);
         let state = if missing.is_empty() { String::new() } else { format!(", skipped without feature {}", missing.join(", ")) };
-        println!("  {:<20} {kind}{state}", member.name());
+        let origin = if member.inherited { ", from the extended workspace" } else { "" };
+        println!("  {:<20} {kind}{state}{origin}", member.name());
     }
 
     println!();
