@@ -5,6 +5,8 @@ pub struct RegistryEntry {
     pub tag_prefix: &'static str,
     pub major: Option<u64>,
     pub dev: bool,
+    pub hidden: bool,
+    pub companions: &'static [&'static str],
     pub subdir: Option<&'static str>,
     pub targets: &'static [&'static str],
     pub options: &'static [(&'static str, &'static str)],
@@ -18,6 +20,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["raylib"],
         options: &[("BUILD_EXAMPLES", "OFF")],
@@ -29,6 +33,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "release-",
         major: Some(3),
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["SDL3::SDL3"],
         options: &[
@@ -45,6 +51,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["glfw"],
         options: &[
@@ -62,6 +70,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["glm::glm"],
         options: &[("GLM_BUILD_TESTS", "OFF")],
@@ -73,6 +83,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["fmt::fmt"],
         options: &[("FMT_TEST", "OFF"), ("FMT_DOC", "OFF"), ("FMT_INSTALL", "OFF")],
@@ -84,6 +96,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["spdlog::spdlog"],
         options: &[],
@@ -95,6 +109,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["EnTT::EnTT"],
         options: &[],
@@ -106,6 +122,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["nlohmann_json::nlohmann_json"],
         options: &[("JSON_BuildTests", "OFF")],
@@ -117,6 +135,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["box2d::box2d"],
         options: &[
@@ -133,6 +153,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: false,
+        hidden: false,
+        companions: &[],
         subdir: Some("Build"),
         targets: &["Jolt"],
         options: &[
@@ -148,12 +170,53 @@ pub const REGISTRY: &[RegistryEntry] = &[
         ],
     },
     RegistryEntry {
+        name: "box3d",
+        description: "Box3D 3D physics engine from the author of Box2D",
+        git: "https://github.com/erincatto/box3d",
+        tag_prefix: "v",
+        major: None,
+        dev: false,
+        hidden: false,
+        companions: &[],
+        subdir: None,
+        targets: &["box3d::box3d"],
+        options: &[("BOX3D_SAMPLES", "OFF"), ("BOX3D_UNIT_TESTS", "OFF"), ("BOX3D_BENCHMARKS", "OFF"), ("BOX3D_DOCS", "OFF")],
+    },
+    RegistryEntry {
+        name: "vulkan",
+        description: "Vulkan headers with volk to load Vulkan at runtime, no SDK needed (call volkInitialize first)",
+        git: "https://github.com/zeux/volk",
+        tag_prefix: "vulkan-sdk-",
+        major: None,
+        dev: false,
+        hidden: false,
+        companions: &["vulkan-headers"],
+        subdir: None,
+        targets: &["volk::volk"],
+        options: &[("VOLK_PULL_IN_VULKAN", "ON"), ("VULKAN_HEADERS_INSTALL_DIR", "{source:vulkan-headers}")],
+    },
+    RegistryEntry {
+        name: "vulkan-headers",
+        description: "The Khronos Vulkan headers, added by vulkan",
+        git: "https://github.com/KhronosGroup/Vulkan-Headers",
+        tag_prefix: "vulkan-sdk-",
+        major: None,
+        dev: false,
+        hidden: true,
+        companions: &[],
+        subdir: None,
+        targets: &["Vulkan::Headers"],
+        options: &[("VULKAN_HEADERS_ENABLE_TESTS", "OFF"), ("VULKAN_HEADERS_ENABLE_INSTALL", "OFF"), ("VULKAN_HEADERS_ENABLE_MODULE", "OFF")],
+    },
+    RegistryEntry {
         name: "doctest",
         description: "Light test framework, its main() is included (goes in [dev-dependencies])",
         git: "https://github.com/doctest/doctest",
         tag_prefix: "v",
         major: None,
         dev: true,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["doctest::doctest_with_main"],
         options: &[("DOCTEST_WITH_TESTS", "OFF"), ("DOCTEST_NO_INSTALL", "ON")],
@@ -165,6 +228,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: Some(3),
         dev: true,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["Catch2::Catch2WithMain"],
         options: &[("CATCH_INSTALL_DOCS", "OFF"), ("CATCH_INSTALL_EXTRAS", "OFF")],
@@ -176,6 +241,8 @@ pub const REGISTRY: &[RegistryEntry] = &[
         tag_prefix: "v",
         major: None,
         dev: true,
+        hidden: false,
+        companions: &[],
         subdir: None,
         targets: &["GTest::gtest_main", "GTest::gmock"],
         options: &[("INSTALL_GTEST", "OFF")],
@@ -184,4 +251,25 @@ pub const REGISTRY: &[RegistryEntry] = &[
 
 pub fn find(name: &str) -> Option<&'static RegistryEntry> {
     REGISTRY.iter().find(|entry| entry.name.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companions_exist_are_hidden_and_share_versions() {
+        for entry in REGISTRY {
+            for companion_name in entry.companions {
+                let companion = find(companion_name).unwrap_or_else(|| panic!("{} names a missing companion {companion_name}", entry.name));
+                assert!(companion.hidden, "{companion_name} should be hidden");
+                assert_eq!(companion.tag_prefix, entry.tag_prefix, "{companion_name} must share {}'s tag format", entry.name);
+            }
+        }
+        let names: Vec<&str> = REGISTRY.iter().map(|entry| entry.name).collect();
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(names.len(), unique.len(), "registry names must be unique");
+    }
 }

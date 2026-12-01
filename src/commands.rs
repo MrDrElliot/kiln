@@ -48,6 +48,10 @@ pub fn resolve_registry_version(name: &str, requested: Option<&str>) -> Result<(
             "`{name}` is not one of kiln's built-in libraries (run `kiln list`), add any CMake project with `kiln add {name} --git <url> --target <cmake target>`"
         )
     })?;
+    if entry.hidden {
+        let owner = REGISTRY.iter().find(|other| other.companions.contains(&entry.name)).map_or("another library", |other| other.name);
+        bail!("`{}` comes with `{owner}`, add that instead", entry.name);
+    }
     let versions = fetch::registry_versions(entry)?;
     match fetch::pick_version(&versions, requested) {
         Some(version) => Ok((entry, version.clone())),
@@ -230,7 +234,7 @@ pub fn clean(cwd: &Path) -> Result<()> {
 
 pub fn list() {
     println!("Built-in libraries (add with `kiln add <name>` or `kiln add <name>@<version>`):\n");
-    for entry in REGISTRY {
+    for entry in REGISTRY.iter().filter(|entry| !entry.hidden) {
         println!("  {:<8} {}", entry.name, entry.description);
     }
     println!("\nAny other CMake project works with `kiln add <name> --git <url> --target <cmake target>`.");

@@ -884,6 +884,7 @@ impl App {
                 let lang = choice.map(|option| option.value).unwrap_or_else(|| "cpp".to_owned());
                 let options: Vec<PickOption> = REGISTRY
                     .iter()
+                    .filter(|entry| !entry.hidden)
                     .map(|entry| PickOption::new(entry.name, entry.name, entry.description))
                     .collect();
                 self.mode = Mode::Pick {
@@ -1165,6 +1166,7 @@ impl App {
             Tab::Dependencies => {
                 let mut options: Vec<PickOption> = REGISTRY
                     .iter()
+                    .filter(|entry| !entry.hidden)
                     .map(|entry| PickOption::new(entry.name, entry.name, entry.description))
                     .collect();
                 options.push(PickOption::new("Git repository...", "git", "any CMake project from git"));

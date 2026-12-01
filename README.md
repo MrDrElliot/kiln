@@ -74,7 +74,9 @@ Every setting shows its current value or what it defaults to, with a line of hel
 
 ## Built-in libraries
 
-`raylib`, `sdl3`, `glfw`, `glm`, `fmt`, `spdlog`, `entt`, `json` (nlohmann), `box2d`, `jolt`, and the test frameworks `doctest`, `catch2` and `googletest`.
+`raylib`, `sdl3`, `glfw`, `vulkan`, `glm`, `fmt`, `spdlog`, `entt`, `json` (nlohmann), `box2d`, `box3d`, `jolt`, and the test frameworks `doctest`, `catch2` and `googletest`.
+
+`vulkan` brings the Khronos Vulkan headers and volk at the same SDK version, so Vulkan works without installing the SDK: call `volkInitialize()` once, then use Vulkan as usual. `kiln update vulkan` moves both together.
 
 Each one knows its git URL, release tag format, CMake target and the options that keep its tests and examples out of your build. Adding a library outside this list takes one `--git` command, and adding one to the list is one entry in `src/registry.rs`.
 

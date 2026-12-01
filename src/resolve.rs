@@ -127,6 +127,15 @@ struct Resolver<'a> {
     features: &'a BTreeSet<String>,
 }
 
+fn registry_checkout(entry: &registry::RegistryEntry, version: &str) -> Result<PathBuf> {
+    let tag = format!("{}{version}", entry.tag_prefix);
+    let checkout = fetch::ensure_source(entry.name, entry.git, &GitRef::Tag(tag), &format!("{} {version}", entry.name))?;
+    Ok(match entry.subdir {
+        Some(subdir) => checkout.join(subdir),
+        None => checkout,
+    })
+}
+
 fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
     if spec.targets().is_empty() {
         vec![name.to_owned()]
@@ -165,21 +174,32 @@ impl Resolver<'_> {
                 let entry = registry::find(name).with_context(|| {
                     format!("`{name}` is not one of kiln's built-in libraries (see `kiln list`), add it with `kiln add {name} --git <url>`")
                 })?;
-                let tag = format!("{}{version}", entry.tag_prefix);
-                let checkout = fetch::ensure_source(entry.name, entry.git, &GitRef::Tag(tag), &format!("{} {version}", entry.name))?;
-                let source_dir = match entry.subdir {
-                    Some(subdir) => checkout.join(subdir),
-                    None => checkout,
-                };
+                let mut links = Vec::new();
+                let mut companion_dirs: Vec<(&str, PathBuf)> = Vec::new();
+                for companion_name in entry.companions {
+                    let companion = registry::find(companion_name)
+                        .with_context(|| format!("`{}` needs `{companion_name}`, which is missing from kiln's list", entry.name))?;
+                    let source_dir = registry_checkout(companion, version)?;
+                    companion_dirs.push((companion.name, source_dir.clone()));
+                    let targets = companion.targets.iter().map(|target| target.to_string()).collect();
+                    let options = companion.options.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+                    links.extend(self.add_external(ExternalDep { name: companion.name.to_owned(), source_dir, targets, options })?);
+                }
+                let source_dir = registry_checkout(entry, version)?;
                 let targets = if spec.targets().is_empty() {
                     entry.targets.iter().map(|target| target.to_string()).collect()
                 } else {
                     spec.targets().to_vec()
                 };
-                let mut options: Vec<(String, String)> =
-                    entry.options.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+                let fill = |value: &str| -> String {
+                    companion_dirs.iter().fold(value.to_owned(), |text, (companion, dir)| {
+                        text.replace(&format!("{{source:{companion}}}"), &dir.to_string_lossy().replace('\\', "/"))
+                    })
+                };
+                let mut options: Vec<(String, String)> = entry.options.iter().map(|(key, value)| (key.to_string(), fill(value))).collect();
                 options.extend(spec.options());
-                self.add_external(ExternalDep { name: name.to_owned(), source_dir, targets, options })
+                links.extend(self.add_external(ExternalDep { name: name.to_owned(), source_dir, targets, options })?);
+                Ok(links)
             }
             Source::Git { url, reference, subdir } => {
                 let display = match &reference {
