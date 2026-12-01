@@ -6,6 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const MANIFEST_NAME: &str = "kiln.toml";
+pub const DEPENDENCIES: &str = "dependencies";
+pub const DEV_DEPENDENCIES: &str = "dev-dependencies";
 
 const CPP_STANDARDS: &[u32] = &[11, 14, 17, 20, 23, 26];
 const C_STANDARDS: &[u32] = &[99, 11, 17, 23];
@@ -17,6 +19,8 @@ pub struct Manifest {
     pub package: Package,
     #[serde(default)]
     pub dependencies: BTreeMap<String, DependencySpec>,
+    #[serde(default, rename = "dev-dependencies")]
+    pub dev_dependencies: BTreeMap<String, DependencySpec>,
     #[serde(default)]
     pub build: BuildSettings,
 }
@@ -215,33 +219,54 @@ pub fn load(root: &Path) -> Result<Manifest> {
     parse(&text).with_context(|| format!("invalid {}", path.display()))
 }
 
-fn edit_document(root: &Path, edit: impl FnOnce(&mut toml_edit::Table) -> Result<()>) -> Result<()> {
+impl Manifest {
+    pub fn find_dependency(&self, name: &str) -> Option<(&'static str, &DependencySpec)> {
+        self.dependencies
+            .get(name)
+            .map(|spec| (DEPENDENCIES, spec))
+            .or_else(|| self.dev_dependencies.get(name).map(|spec| (DEV_DEPENDENCIES, spec)))
+    }
+}
+
+fn read_document(root: &Path) -> Result<(PathBuf, toml_edit::DocumentMut)> {
     let path = root.join(MANIFEST_NAME);
     let text = fs::read_to_string(&path).with_context(|| format!("could not read {}", path.display()))?;
-    let mut document: toml_edit::DocumentMut = text.parse().with_context(|| format!("invalid {}", path.display()))?;
-    let dependencies = document
-        .entry("dependencies")
+    let document = text.parse().with_context(|| format!("invalid {}", path.display()))?;
+    Ok((path, document))
+}
+
+fn write_document(path: &Path, document: &toml_edit::DocumentMut) -> Result<()> {
+    fs::write(path, document.to_string()).with_context(|| format!("could not write {}", path.display()))
+}
+
+pub fn set_dependency(root: &Path, section: &str, name: &str, item: toml_edit::Item) -> Result<()> {
+    let (path, mut document) = read_document(root)?;
+    let other = if section == DEPENDENCIES { DEV_DEPENDENCIES } else { DEPENDENCIES };
+    if let Some(table) = document.get_mut(other).and_then(|item| item.as_table_like_mut()) {
+        table.remove(name);
+    }
+    document
+        .entry(section)
         .or_insert(toml_edit::table())
-        .as_table_mut()
-        .context("[dependencies] in kiln.toml must be a table")?;
-    edit(dependencies)?;
-    fs::write(&path, document.to_string()).with_context(|| format!("could not write {}", path.display()))
+        .as_table_like_mut()
+        .with_context(|| format!("[{section}] in {MANIFEST_NAME} must be a table"))?
+        .insert(name, item);
+    write_document(&path, &document)
 }
 
-pub fn set_dependency(root: &Path, name: &str, item: toml_edit::Item) -> Result<()> {
-    edit_document(root, |dependencies| {
-        dependencies.insert(name, item);
-        Ok(())
-    })
-}
-
-pub fn remove_dependency(root: &Path, name: &str) -> Result<bool> {
-    let mut removed = false;
-    edit_document(root, |dependencies| {
-        removed = dependencies.remove(name).is_some();
-        Ok(())
-    })?;
-    Ok(removed)
+pub fn remove_dependency(root: &Path, name: &str) -> Result<Option<&'static str>> {
+    let (path, mut document) = read_document(root)?;
+    for section in [DEPENDENCIES, DEV_DEPENDENCIES] {
+        let removed = document
+            .get_mut(section)
+            .and_then(|item| item.as_table_like_mut())
+            .is_some_and(|table| table.remove(name).is_some());
+        if removed {
+            write_document(&path, &document)?;
+            return Ok(Some(section));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -280,6 +305,24 @@ mod tests {
         assert!(parse("[package]\nname = \"test\"").is_err());
         assert!(parse("[package]\nname = \"ok\"\nstd = 19").is_err());
         assert!(parse("[package]\nname = \"ok\"\nlang = \"c\"\nstd = 17").is_ok());
+    }
+
+    #[test]
+    fn moves_dependency_between_sections_and_keeps_comments() {
+        let dir = std::env::temp_dir().join(format!("kiln-manifest-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MANIFEST_NAME), "[package]\nname = \"ok\"\n\n[dependencies]\n# keep me\nglm = \"1.0.3\"\nfmt = \"12.0.0\"\n").unwrap();
+
+        set_dependency(&dir, DEV_DEPENDENCIES, "fmt", toml_edit::value("12.1.0")).unwrap();
+        let text = fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap();
+        assert!(text.contains("# keep me\nglm"));
+        let manifest = parse(&text).unwrap();
+        assert_eq!(manifest.dependencies.keys().collect::<Vec<_>>(), ["glm"]);
+        assert!(matches!(manifest.find_dependency("fmt"), Some((DEV_DEPENDENCIES, _))));
+
+        assert_eq!(remove_dependency(&dir, "fmt").unwrap(), Some(DEV_DEPENDENCIES));
+        assert_eq!(remove_dependency(&dir, "fmt").unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

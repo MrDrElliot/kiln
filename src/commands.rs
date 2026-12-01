@@ -1,12 +1,13 @@
-use crate::builder::{self, Profile};
+use crate::builder::{self, Goal, Profile};
+use crate::cmake_gen;
 use crate::fetch;
-use crate::manifest::{self, DependencySpec, Kind};
+use crate::manifest::{self, DependencySpec, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
 use crate::registry::{self, RegistryEntry, REGISTRY};
 use crate::resolve;
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 #[derive(clap::Args)]
@@ -25,6 +26,8 @@ pub struct AddArgs {
     pub path: Option<String>,
     #[arg(long = "target", help = "CMake target to link, repeat for several (defaults to the library name)")]
     pub targets: Vec<String>,
+    #[arg(long, help = "Only link it into tests, under [dev-dependencies]")]
+    pub dev: bool,
 }
 
 pub fn split_spec(spec: &str) -> (&str, Option<&str>) {
@@ -68,8 +71,9 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
             table.insert("targets", string_array(&args.targets));
             toml_edit::Item::Value(table.into())
         };
-        manifest::set_dependency(&root, entry.name, item)?;
-        ui::status("Added", &format!("{} {version}", entry.name));
+        let section = if args.dev || entry.dev { DEV_DEPENDENCIES } else { DEPENDENCIES };
+        manifest::set_dependency(&root, section, entry.name, item)?;
+        ui::status("Added", &format!("{} {version}{}", entry.name, section_note(section)));
         return Ok(());
     }
 
@@ -92,13 +96,14 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
         table.insert("targets", string_array(&args.targets));
     }
 
-    manifest::set_dependency(&root, name, toml_edit::Item::Value(table.into()))?;
+    let section = if args.dev { DEV_DEPENDENCIES } else { DEPENDENCIES };
+    manifest::set_dependency(&root, section, name, toml_edit::Item::Value(table.into()))?;
     let checked = manifest::load(&root).and_then(|manifest| resolve::check_dependency(&root, &manifest, name));
     if let Err(error) = checked {
         manifest::remove_dependency(&root, name)?;
         return Err(error.context(format!("did not add `{name}`")));
     }
-    ui::status("Added", name);
+    ui::status("Added", &format!("{name}{}", section_note(section)));
     if args.targets.is_empty() && args.path.as_deref().is_none_or(|path| !root.join(path).join(manifest::MANIFEST_NAME).is_file()) {
         ui::warn(&format!("linking the CMake target `{name}`, pass --target if the library names its target differently"));
     }
@@ -107,18 +112,66 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
 
 pub fn remove(cwd: &Path, name: &str) -> Result<()> {
     let root = manifest::find_root(cwd)?;
-    if !manifest::remove_dependency(&root, name)? {
+    let Some(section) = manifest::remove_dependency(&root, name)? else {
         bail!("`{name}` is not a dependency in {}", manifest::MANIFEST_NAME);
-    }
-    ui::status("Removed", name);
+    };
+    ui::status("Removed", &format!("{name}{}", section_note(section)));
     Ok(())
+}
+
+fn section_note(section: &str) -> &'static str {
+    if section == DEV_DEPENDENCIES {
+        " (dev, tests only)"
+    } else {
+        ""
+    }
 }
 
 pub fn build(cwd: &Path, profile: Profile) -> Result<()> {
     let root = manifest::find_root(cwd)?;
     let manifest = manifest::load(&root)?;
-    builder::build(&root, &manifest, profile)?;
+    builder::build(&root, &manifest, profile, Goal::Program)?;
     Ok(())
+}
+
+pub fn test(cwd: &Path, profile: Profile, filter: Option<&str>, args: &[String]) -> Result<ExitCode> {
+    let root = manifest::find_root(cwd)?;
+    let manifest = manifest::load(&root)?;
+    let layout = cmake_gen::test_layout(&root);
+    let selected: Vec<&PathBuf> = layout
+        .tests
+        .iter()
+        .filter(|test| filter.is_none_or(|wanted| cmake_gen::test_name(test).contains(wanted)))
+        .collect();
+    if let (Some(wanted), true, false) = (filter, selected.is_empty(), layout.tests.is_empty()) {
+        bail!("no test in tests/ has `{wanted}` in its name");
+    }
+    let binary_dir = builder::build(&root, &manifest, profile, Goal::Tests)?;
+
+    let mut failed = Vec::new();
+    for test in &selected {
+        let name = cmake_gen::test_name(test);
+        let executable = builder::test_executable_path(&binary_dir, test);
+        let file = test.file_name().map(|file| file.to_string_lossy().into_owned()).unwrap_or_default();
+        ui::status("Running", &format!("tests/{file}"));
+        let status = Command::new(&executable)
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .with_context(|| format!("could not start {}", executable.display()))?;
+        if !status.success() {
+            failed.push(name);
+        }
+    }
+
+    let passed = selected.len() - failed.len();
+    if failed.is_empty() {
+        ui::status("Passed", &format!("{passed} of {} test programs", selected.len()));
+        Ok(ExitCode::SUCCESS)
+    } else {
+        ui::error(&format!("{} of {} test programs failed ({})", failed.len(), selected.len(), failed.join(", ")));
+        Ok(ExitCode::FAILURE)
+    }
 }
 
 pub fn run(cwd: &Path, profile: Profile, args: &[String]) -> Result<ExitCode> {
@@ -127,7 +180,7 @@ pub fn run(cwd: &Path, profile: Profile, args: &[String]) -> Result<ExitCode> {
     if manifest.package.kind == Kind::Lib {
         bail!("`{}` is a library, there is nothing to run (use `kiln build`)", manifest.package.name);
     }
-    let binary_dir = builder::build(&root, &manifest, profile)?;
+    let binary_dir = builder::build(&root, &manifest, profile, Goal::Program)?;
     let executable = builder::executable_path(&binary_dir, &manifest);
     let shown = executable.strip_prefix(&root).unwrap_or(&executable);
     ui::status("Running", &shown.display().to_string());
@@ -172,7 +225,9 @@ pub fn update(cwd: &Path, only: Option<&str>) -> Result<()> {
     let manifest = manifest::load(&root)?;
     let mut matched = false;
     let mut changed = 0;
-    for (name, spec) in &manifest.dependencies {
+    let sections = [(DEPENDENCIES, &manifest.dependencies), (DEV_DEPENDENCIES, &manifest.dev_dependencies)];
+    let all = sections.iter().flat_map(|(section, map)| map.iter().map(move |(name, spec)| (*section, name, spec)));
+    for (section, name, spec) in all {
         if only.is_some_and(|wanted| !wanted.eq_ignore_ascii_case(name)) {
             continue;
         }
@@ -186,7 +241,7 @@ pub fn update(cwd: &Path, only: Option<&str>) -> Result<()> {
         let versions = fetch::registry_versions(entry)?;
         let Some(latest) = versions.last() else { continue };
         if latest != current {
-            manifest::set_dependency(&root, name, toml_edit::value(latest.as_str()))?;
+            manifest::set_dependency(&root, section, name, toml_edit::value(latest.as_str()))?;
             ui::status("Updated", &format!("{name} {current} -> {latest}"));
             changed += 1;
         }

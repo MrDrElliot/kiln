@@ -1,7 +1,9 @@
 use crate::commands::{resolve_registry_version, split_spec};
 use crate::manifest::{self, Kind, Lang, MANIFEST_NAME};
+use crate::registry::RegistryEntry;
 use crate::ui;
 use anyhow::{bail, Context, Result};
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -149,7 +151,7 @@ pub fn init_project(cwd: &Path, name: Option<&str>, options: &NewOptions) -> Res
     Ok(())
 }
 
-fn resolve_with(options: &NewOptions) -> Result<Vec<(&'static str, String)>> {
+fn resolve_with(options: &NewOptions) -> Result<Vec<(&'static RegistryEntry, String)>> {
     options
         .with
         .iter()
@@ -157,8 +159,7 @@ fn resolve_with(options: &NewOptions) -> Result<Vec<(&'static str, String)>> {
         .filter(|spec| !spec.is_empty())
         .map(|spec| {
             let (name, requested) = split_spec(spec);
-            let (entry, version) = resolve_registry_version(name, requested)?;
-            Ok((entry.name, version))
+            resolve_registry_version(name, requested)
         })
         .collect()
 }
@@ -177,7 +178,7 @@ fn write_new(path: &Path, contents: &str) -> Result<()> {
     fs::write(path, contents).with_context(|| format!("could not write {}", path.display()))
 }
 
-fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&str, String)]) -> String {
+fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&RegistryEntry, String)]) -> String {
     let mut text = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
     if options.kind() == Kind::Lib {
         text.push_str("kind = \"lib\"\n");
@@ -190,18 +191,27 @@ fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&str, String
         }
     };
     text.push_str(&format!("std = {standard}\n\n[dependencies]\n"));
-    for (dependency, version) in dependencies {
-        text.push_str(&format!("{dependency} = \"{version}\"\n"));
+    let lines = |dev: bool| -> String {
+        let mut section = String::new();
+        for (entry, version) in dependencies.iter().filter(|(entry, _)| entry.dev == dev) {
+            let _ = writeln!(section, "{} = \"{version}\"", entry.name);
+        }
+        section
+    };
+    text.push_str(&lines(false));
+    let dev_lines = lines(true);
+    if !dev_lines.is_empty() {
+        text.push_str(&format!("\n[dev-dependencies]\n{dev_lines}"));
     }
     text
 }
 
-fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[(&str, String)]) -> Result<()> {
+fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[(&RegistryEntry, String)]) -> Result<()> {
     let manifest = manifest_text(name, options, dependencies);
     manifest::parse(&manifest).context("kiln generated an invalid kiln.toml")?;
     write_new(&root.join(MANIFEST_NAME), &manifest)?;
 
-    let uses_raylib = dependencies.iter().any(|(dependency, _)| *dependency == "raylib");
+    let uses_raylib = dependencies.iter().any(|(entry, _)| entry.name == "raylib");
     let src = root.join("src");
     let include = root.join("include").join(name);
     match (options.kind(), options.lang()) {

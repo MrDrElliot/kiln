@@ -3,6 +3,7 @@ mod cmake_gen;
 mod commands;
 mod fetch;
 mod manifest;
+mod msvc;
 mod registry;
 mod resolve;
 mod scaffold;
@@ -51,6 +52,15 @@ enum Command {
         #[arg(last = true, help = "Arguments passed to the program after --")]
         args: Vec<String>,
     },
+    #[command(alias = "t", about = "Build and run every test program in tests/")]
+    Test {
+        #[arg(help = "Only run tests whose file name contains this")]
+        filter: Option<String>,
+        #[arg(short, long, help = "Build with optimizations")]
+        release: bool,
+        #[arg(last = true, help = "Arguments passed to each test program after --")]
+        args: Vec<String>,
+    },
     #[command(about = "Delete the target folder")]
     Clean,
     #[command(about = "Show the libraries kiln knows by name")]
@@ -78,6 +88,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Remove { name } => commands::remove(&cwd, &name)?,
         Command::Build { release } => commands::build(&cwd, Profile::from_release(release))?,
         Command::Run { release, args } => return commands::run(&cwd, Profile::from_release(release), &args),
+        Command::Test { filter, release, args } => {
+            return commands::test(&cwd, Profile::from_release(release), filter.as_deref(), &args)
+        }
         Command::Clean => commands::clean(&cwd)?,
         Command::List => commands::list(),
         Command::Update { name } => commands::update(&cwd, name.as_deref())?,

@@ -2,6 +2,7 @@ use crate::fetch::{self, GitRef};
 use crate::manifest::{self, DependencySpec, Kind, Manifest, Source, MANIFEST_NAME};
 use crate::registry;
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct ExternalDep {
@@ -21,6 +22,7 @@ pub struct Graph {
     pub externals: Vec<ExternalDep>,
     pub local_libs: Vec<LocalLib>,
     pub root_links: Vec<String>,
+    pub test_links: Vec<String>,
 }
 
 pub fn canonical(path: &Path) -> Result<PathBuf> {
@@ -35,14 +37,14 @@ pub fn canonical(path: &Path) -> Result<PathBuf> {
 pub fn resolve(root: &Path, manifest: &Manifest) -> Result<Graph> {
     let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new() };
     let mut visiting = vec![canonical(root)?];
-    let root_links = resolver.resolve_dependencies(root, manifest, &mut visiting)?;
-    Ok(Graph { externals: resolver.externals, local_libs: resolver.local_libs, root_links })
+    let root_links = resolver.resolve_dependencies(root, manifest, &manifest.dependencies, &mut visiting)?;
+    let test_links = resolver.resolve_dependencies(root, manifest, &manifest.dev_dependencies, &mut visiting)?;
+    Ok(Graph { externals: resolver.externals, local_libs: resolver.local_libs, root_links, test_links })
 }
 
 pub fn check_dependency(root: &Path, manifest: &Manifest, name: &str) -> Result<()> {
-    let spec = manifest
-        .dependencies
-        .get(name)
+    let (_, spec) = manifest
+        .find_dependency(name)
         .with_context(|| format!("`{name}` is not a dependency of `{}`", manifest.package.name))?;
     let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new() };
     let mut visiting = vec![canonical(root)?];
@@ -64,9 +66,15 @@ fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
 }
 
 impl Resolver {
-    fn resolve_dependencies(&mut self, base: &Path, manifest: &Manifest, visiting: &mut Vec<PathBuf>) -> Result<Vec<String>> {
+    fn resolve_dependencies(
+        &mut self,
+        base: &Path,
+        manifest: &Manifest,
+        dependencies: &BTreeMap<String, DependencySpec>,
+        visiting: &mut Vec<PathBuf>,
+    ) -> Result<Vec<String>> {
         let mut links = Vec::new();
-        for (name, spec) in &manifest.dependencies {
+        for (name, spec) in dependencies {
             let targets = self
                 .resolve_one(base, name, spec, visiting)
                 .with_context(|| format!("dependency `{name}` of `{}`", manifest.package.name))?;
@@ -144,7 +152,7 @@ impl Resolver {
             bail!("{} is not a library, set kind = \"lib\" in its {MANIFEST_NAME}", dir.display());
         }
         visiting.push(dir.to_path_buf());
-        let links = self.resolve_dependencies(dir, &manifest, visiting)?;
+        let links = self.resolve_dependencies(dir, &manifest, &manifest.dependencies, visiting)?;
         visiting.pop();
         let name = manifest.package.name.clone();
         self.local_libs.push(LocalLib { root: dir.to_path_buf(), manifest, links });
