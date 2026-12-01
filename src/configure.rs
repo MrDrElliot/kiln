@@ -108,7 +108,7 @@ fn section<'a>(document: &'a mut toml_edit::DocumentMut, group: &str, name: &str
     Ok((table, existed))
 }
 
-fn validate_name(kind: &str, name: &str) -> Result<()> {
+pub fn validate_name(kind: &str, name: &str) -> Result<()> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         bail!("`{name}` is not a valid {kind} name, use letters, digits, `-` and `_`");
     }
@@ -236,7 +236,7 @@ fn add_profile(project: &Project, args: &ProfileArgs) -> Result<()> {
     Ok(())
 }
 
-fn remove_profile(project: &Project, name: &str) -> Result<()> {
+pub fn check_profile_removal(project: &Project, name: &str) -> Result<()> {
     let dependents: Vec<&str> = project
         .profiles
         .iter()
@@ -252,6 +252,23 @@ fn remove_profile(project: &Project, name: &str) -> Result<()> {
         }
         bail!("there is no profile named `{name}`, the profiles are {}", profile::profile_names(&project.profiles).join(", "));
     }
+    Ok(())
+}
+
+pub fn check_feature_removal(project: &Project, name: &str) -> Result<()> {
+    if !project.features.contains_key(name) {
+        let known: Vec<&str> = project.features.keys().map(String::as_str).collect();
+        bail!("there is no feature named `{name}`, the features are {}", if known.is_empty() { "none".to_owned() } else { known.join(", ") });
+    }
+    let uses = uses_of_feature(project, name);
+    if !uses.is_empty() {
+        bail!("feature `{name}` is still used by {}, remove those uses first", uses.join(", "));
+    }
+    Ok(())
+}
+
+fn remove_profile(project: &Project, name: &str) -> Result<()> {
+    check_profile_removal(project, name)?;
     edit_root(project, |document| {
         if let Some(groups) = document.get_mut("profile").and_then(|item| item.as_table_mut()) {
             groups.remove(name);
@@ -344,14 +361,7 @@ fn uses_of_feature(project: &Project, name: &str) -> Vec<String> {
 }
 
 fn remove_feature(project: &Project, name: &str) -> Result<()> {
-    if !project.features.contains_key(name) {
-        let known: Vec<&str> = project.features.keys().map(String::as_str).collect();
-        bail!("there is no feature named `{name}`, the features are {}", if known.is_empty() { "none".to_owned() } else { known.join(", ") });
-    }
-    let uses = uses_of_feature(project, name);
-    if !uses.is_empty() {
-        bail!("feature `{name}` is still used by {}, remove those uses first", uses.join(", "));
-    }
+    check_feature_removal(project, name)?;
     edit_root(project, |document| {
         if let Some(groups) = document.get_mut("features").and_then(|item| item.as_table_mut()) {
             groups.remove(name);

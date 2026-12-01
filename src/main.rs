@@ -15,6 +15,7 @@ mod resolve;
 mod scaffold;
 mod sources;
 mod toolchain;
+mod tui;
 mod ui;
 
 use anyhow::Result;
@@ -100,6 +101,8 @@ enum Command {
         #[command(subcommand)]
         action: configure::FeatureAction,
     },
+    #[command(alias = "config", about = "Set up and change projects in an interactive terminal interface")]
+    Ui,
 }
 
 fn main() -> ExitCode {
@@ -130,6 +133,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Info { options } => commands::info(&cwd, &options)?,
         Command::Profile { action } => configure::profile(&cwd, &action)?,
         Command::Feature { action } => configure::feature(&cwd, &action)?,
+        Command::Ui => tui::run(&cwd)?,
     }
     Ok(ExitCode::SUCCESS)
 }

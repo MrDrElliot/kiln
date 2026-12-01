@@ -20,12 +20,34 @@ cargo install --path .
 
 On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or `compiler = "clang"` in `[build]` to use Visual Studio's compiler or clang instead. kiln finds Visual Studio itself and sets up its environment, so there is no Developer Prompt to open.
 
+## The terminal interface
+
+```powershell
+kiln ui
+```
+
+`kiln ui` (or `kiln config`) opens a full-screen interface for setting a project up without remembering any commands or settings. In a folder with no `kiln.toml` it walks you through making a new project: what kind, its name, the language and which libraries to start with.
+
+| Tab | What you can do there |
+|---|---|
+| Overview | See every project at a glance, and pick the profile, features and target that build, run and test use. |
+| Project | Name, kind, language, standard, reflection and required features. |
+| Dependencies | Add a built-in library (with a version picked from its releases), a git repository or a local folder, mark one private, for tests only, or limited to a feature or platform. |
+| Build | Every `[build]` setting, for all platforms, one platform, or while a feature is on or off. |
+| Profiles | Add profiles and change what they do. Unset options show the value they inherit. |
+| Features | Add features, choose when they are on, and what they define. |
+| Toolchains | See every compiler, its version and reflection support, and register or remove your own. |
+| Workspace | Add projects to the workspace, and pick its default program, compiler and output folder. |
+
+Every setting shows its current value or what it defaults to, with a line of help underneath. Enter changes it: switches toggle, lists are typed comma-separated, and choices come from a list. Changes are saved to `kiln.toml` straight away, keeping its comments, and a change that would break the project is undone and explained. `b`, `r` and `t` build, run and test, `[` and `]` switch which project of a workspace you are editing, and `?` lists every key.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `kiln new <name>` | Create a project in a new folder. `--lib` for a static library, `--c` for C, `--with raylib,glm` to add libraries, `--std 26` for a standard, `--reflection` for a C++26 reflection starter, `--compiler msvc` to pick a compiler. |
 | `kiln init` | Same as `new`, in the current folder. |
+| `kiln ui` | Open the terminal interface to set up or change a project. |
 | `kiln new <name> --shared` | Create a shared library (DLL or `.so`) whose header already uses its `<NAME>_API` export macro. |
 | `kiln new <name> --workspace` | Create a workspace for several projects, such as a library and the app that uses it. `kiln new` inside it adds members. |
 | `kiln add <lib>` | Add a built-in library at its newest release. `kiln add raylib@5` picks the newest 5.x. |
