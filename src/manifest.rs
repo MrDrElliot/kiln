@@ -410,6 +410,8 @@ pub struct DetailedDependency {
     pub targets: Vec<String>,
     #[serde(default)]
     pub options: BTreeMap<String, OptionValue>,
+    #[serde(default)]
+    pub components: Vec<String>,
     pub feature: Option<String>,
     pub platform: Option<String>,
     #[serde(default)]
@@ -488,6 +490,10 @@ impl DependencySpec {
         self.detail()
             .map(|detail| detail.options.iter().map(|(key, value)| (key.clone(), value.to_cmake())).collect())
             .unwrap_or_default()
+    }
+
+    pub fn components(&self) -> &[String] {
+        self.detail().map_or(&[], |detail| &detail.components)
     }
 
     pub fn is_private(&self) -> bool {

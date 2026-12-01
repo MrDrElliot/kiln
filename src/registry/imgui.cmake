@@ -1,0 +1,57 @@
+cmake_minimum_required(VERSION 3.21)
+project(kiln_imgui LANGUAGES CXX)
+
+get_filename_component(IMGUI_DIR "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+
+add_library(imgui STATIC
+    "${IMGUI_DIR}/imgui.cpp"
+    "${IMGUI_DIR}/imgui_demo.cpp"
+    "${IMGUI_DIR}/imgui_draw.cpp"
+    "${IMGUI_DIR}/imgui_tables.cpp"
+    "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/misc/cpp/imgui_stdlib.cpp")
+add_library(imgui::imgui ALIAS imgui)
+target_include_directories(imgui PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends" "${IMGUI_DIR}/misc/cpp")
+if(WIN32)
+    target_link_libraries(imgui PUBLIC imm32)
+endif()
+
+function(imgui_backend name)
+    target_sources(imgui PRIVATE "${IMGUI_DIR}/backends/imgui_impl_${name}.cpp")
+    target_link_libraries(imgui PUBLIC ${ARGN})
+endfunction()
+
+if(IMGUI_BACKEND_GLFW)
+    imgui_backend(glfw glfw)
+endif()
+if(IMGUI_BACKEND_SDL3)
+    imgui_backend(sdl3 SDL3::SDL3)
+endif()
+if(IMGUI_BACKEND_SDLGPU3)
+    imgui_backend(sdlgpu3 SDL3::SDL3)
+endif()
+if(IMGUI_BACKEND_SDLRENDERER3)
+    imgui_backend(sdlrenderer3 SDL3::SDL3)
+endif()
+if(IMGUI_BACKEND_OPENGL3)
+    find_package(OpenGL REQUIRED)
+    imgui_backend(opengl3 OpenGL::GL ${CMAKE_DL_LIBS})
+endif()
+if(IMGUI_BACKEND_VULKAN)
+    imgui_backend(vulkan volk::volk)
+    target_compile_definitions(imgui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
+endif()
+if(WIN32 AND IMGUI_BACKEND_WIN32)
+    imgui_backend(win32 dwmapi)
+endif()
+if(WIN32 AND IMGUI_BACKEND_DX11)
+    imgui_backend(dx11 d3d11 dxgi d3dcompiler)
+endif()
+if(WIN32 AND IMGUI_BACKEND_DX12)
+    imgui_backend(dx12 d3d12 dxgi d3dcompiler)
+endif()
+if(IMGUI_BACKEND_RAYLIB)
+    target_sources(imgui PRIVATE "${RLIMGUI_DIR}/rlImGui.cpp")
+    target_include_directories(imgui PUBLIC "${RLIMGUI_DIR}")
+    target_link_libraries(imgui PUBLIC raylib)
+endif()

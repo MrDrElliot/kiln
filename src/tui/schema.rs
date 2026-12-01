@@ -8,6 +8,7 @@ pub enum Source {
     Features,
     Platforms,
     Programs,
+    Components,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +112,7 @@ pub const FEATURE_FIELDS: &[Field] = &[
 
 pub const REGISTRY_DEPENDENCY_FIELDS: &[Field] = &[
     field("version", "Version", FieldKind::Text, "The release to use. kiln update moves it to the newest."),
+    field("components", "Components", FieldKind::Multi(Source::Components), "Optional parts of the library, such as imgui's backends."),
     field("private", "Private", FieldKind::Bool, "Link it into this project only, without passing it on to users."),
     field("feature", "Only with feature", FieldKind::Choice(Source::Features), "Only link it while this feature is on."),
     field("platform", "Only on platform", FieldKind::Choice(Source::Platforms), "Only link it on this platform."),

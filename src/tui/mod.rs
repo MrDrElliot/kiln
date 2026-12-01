@@ -642,6 +642,12 @@ impl App {
                 .filter(|member| member.manifest.package.kind == Kind::Bin)
                 .map(|member| PickOption::new(member.name(), member.name(), ""))
                 .collect(),
+            Source::Components => location
+                .path
+                .get(1)
+                .and_then(|name| registry::find(name))
+                .map(|entry| entry.components.iter().map(|component| PickOption::new(component.name, component.name, component.description)).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -1618,6 +1624,22 @@ description = \"verbose logs\"
         press(&mut app, &[KeyCode::Char('d'), KeyCode::Char('y')]);
         assert!(app.message.as_ref().is_some_and(|(text, error)| *error && text.contains("still used")));
         assert!(fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap().contains("[features.logging]"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn picks_components_of_a_built_in_library() {
+        let dir = temp_project("components");
+        fs::write(dir.join(MANIFEST_NAME), "[package]\nname = \"demo\"\n\n[dependencies]\nimgui = \"1.93.1\"\n").unwrap();
+        let mut app = App::new(&dir);
+        app.switch_tab(Tab::Dependencies);
+        app.focus = Focus::Form;
+        app.field_index = app.form().unwrap().0.iter().position(|field| field.key == "components").unwrap();
+        press(&mut app, &[KeyCode::Enter]);
+        assert!(screen(&app, 110, 30).contains("the docking branch"));
+        press(&mut app, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
+        let text = fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap();
+        assert!(text.contains("imgui = { version = \"1.93.1\", components = [\"docking\", \"glfw\"] }"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

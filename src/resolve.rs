@@ -4,6 +4,7 @@ use crate::project::Member;
 use crate::registry;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct ExternalDep {
@@ -52,7 +53,7 @@ pub fn missing_features<'a>(manifest: &'a Manifest, features: &BTreeSet<String>)
 
 pub fn resolve(members: &[Member], active: &[bool], features: &BTreeSet<String>) -> Result<Graph> {
     let workspace: BTreeMap<String, PathBuf> = members.iter().map(|member| (member.name().to_owned(), member.root.clone())).collect();
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features, workspace: &workspace };
+    let mut resolver = Resolver::new(features, &workspace);
     let mut member_links = Vec::new();
     for (member, is_active) in members.iter().zip(active) {
         if !is_active {
@@ -70,6 +71,7 @@ pub fn resolve(members: &[Member], active: &[bool], features: &BTreeSet<String>)
         let test_links = resolver.resolve_dependencies(&member.root, manifest, &manifest.dev_dependencies, &mut visiting)?;
         member_links.push(MemberLinks { links, test_links });
     }
+    resolver.check_requirements()?;
     Ok(Graph { externals: resolver.externals, local_libs: resolver.local_libs, members: member_links })
 }
 
@@ -82,7 +84,7 @@ pub fn check_dependency(root: &Path, manifest: &Manifest, name: &str) -> Result<
         return Ok(());
     }
     let no_workspace = BTreeMap::new();
-    let mut resolver = Resolver { externals: Vec::new(), local_libs: Vec::new(), features: &all_features, workspace: &no_workspace };
+    let mut resolver = Resolver::new(&all_features, &no_workspace);
     let mut visiting = vec![canonical(root)?];
     resolver.resolve_one(root, name, spec, &mut visiting)?;
     Ok(())
@@ -129,17 +131,48 @@ fn find_path<'a>(edges: &BTreeMap<&'a str, Vec<&'a str>>, wanted: &str, path: &m
 struct Resolver<'a> {
     externals: Vec<ExternalDep>,
     local_libs: Vec<LocalLib>,
+    requirements: Vec<Requirement>,
     features: &'a BTreeSet<String>,
     workspace: &'a BTreeMap<String, PathBuf>,
 }
 
-fn registry_checkout(entry: &registry::RegistryEntry, version: &str) -> Result<PathBuf> {
-    let tag = format!("{}{version}", entry.tag_prefix);
-    let checkout = fetch::ensure_source(entry.name, entry.git, &GitRef::Tag(tag), &format!("{} {version}", entry.name))?;
-    Ok(match entry.subdir {
+struct Requirement {
+    library: &'static str,
+    component: &'static str,
+    needed: &'static str,
+}
+
+const BUILD_SCRIPT_FOLDER: &str = "kiln-cmake";
+
+fn registry_checkout(entry: &registry::RegistryEntry, version: &str, tag_suffix: &str) -> Result<PathBuf> {
+    let tag = format!("{}{version}{tag_suffix}", entry.tag_prefix);
+    let checkout = fetch::ensure_source(entry.name, entry.git, &GitRef::Tag(tag), &format!("{} {version}{tag_suffix}", entry.name))?;
+    let source_dir = match entry.subdir {
         Some(subdir) => checkout.join(subdir),
         None => checkout,
-    })
+    };
+    let Some(script) = entry.build_script else {
+        return Ok(source_dir);
+    };
+    let script_dir = source_dir.join(BUILD_SCRIPT_FOLDER);
+    let script_path = script_dir.join("CMakeLists.txt");
+    if fs::read_to_string(&script_path).ok().as_deref() != Some(script) {
+        fs::create_dir_all(&script_dir).with_context(|| format!("could not create {}", script_dir.display()))?;
+        fs::write(&script_path, script).with_context(|| format!("could not write {}", script_path.display()))?;
+    }
+    Ok(script_dir)
+}
+
+fn chosen_components(entry: &registry::RegistryEntry, names: &[String]) -> Result<Vec<&'static registry::Component>> {
+    names
+        .iter()
+        .map(|name| {
+            entry.component(name).with_context(|| match entry.components {
+                [] => format!("`{}` has no components", entry.name),
+                _ => format!("`{}` has no component `{name}`, choose from {}", entry.name, entry.component_names().join(", ")),
+            })
+        })
+        .collect()
 }
 
 fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
@@ -150,7 +183,21 @@ fn targets_or_name(spec: &DependencySpec, name: &str) -> Vec<String> {
     }
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    fn new(features: &'a BTreeSet<String>, workspace: &'a BTreeMap<String, PathBuf>) -> Self {
+        Resolver { externals: Vec::new(), local_libs: Vec::new(), requirements: Vec::new(), features, workspace }
+    }
+
+    fn check_requirements(&self) -> Result<()> {
+        for requirement in &self.requirements {
+            if !self.externals.iter().any(|external| external.name == requirement.needed) {
+                let Requirement { library, component, needed } = requirement;
+                bail!("the `{component}` component of `{library}` needs `{needed}` in the build, add it with `kiln add {needed}`");
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_dependencies(
         &mut self,
         base: &Path,
@@ -175,34 +222,49 @@ impl Resolver<'_> {
     }
 
     fn resolve_one(&mut self, base: &Path, name: &str, spec: &DependencySpec, visiting: &mut Vec<PathBuf>) -> Result<Vec<Link>> {
-        match spec.source()? {
+        let source = spec.source()?;
+        if !spec.components().is_empty() && !matches!(source, Source::Registry { .. }) {
+            bail!("`components` only work with kiln's built-in libraries, use `options` to configure other CMake projects");
+        }
+        match source {
             Source::Registry { version } => {
                 let entry = registry::find(name).with_context(|| {
                     format!("`{name}` is not one of kiln's built-in libraries (see `kiln list`), add it with `kiln add {name} --git <url>`")
                 })?;
+                let components = chosen_components(entry, spec.components())?;
                 let mut links = Vec::new();
-                let mut companion_dirs: Vec<(&str, PathBuf)> = Vec::new();
+                let mut extra_sources: Vec<(&str, PathBuf)> = Vec::new();
                 for companion_name in entry.companions {
                     let companion = registry::find(companion_name)
                         .with_context(|| format!("`{}` needs `{companion_name}`, which is missing from kiln's list", entry.name))?;
-                    let source_dir = registry_checkout(companion, version)?;
-                    companion_dirs.push((companion.name, source_dir.clone()));
+                    let source_dir = registry_checkout(companion, version, "")?;
+                    extra_sources.push((companion.name, source_dir.clone()));
                     let targets = companion.targets.iter().map(|target| target.to_string()).collect();
                     let options = companion.options.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
                     links.extend(self.add_external(ExternalDep { name: companion.name.to_owned(), source_dir, targets, options })?);
                 }
-                let source_dir = registry_checkout(entry, version)?;
+                for component in &components {
+                    for pinned in component.sources {
+                        let reference = GitRef::Rev(pinned.rev.to_owned());
+                        let display = format!("{} for {} {}", pinned.name, entry.name, component.name);
+                        extra_sources.push((pinned.name, fetch::ensure_source(pinned.name, pinned.git, &reference, &display)?));
+                    }
+                    self.requirements.extend(component.requires.iter().map(|needed| Requirement { library: entry.name, component: component.name, needed }));
+                }
+                let tag_suffix = components.iter().map(|component| component.tag_suffix).find(|suffix| !suffix.is_empty()).unwrap_or("");
+                let source_dir = registry_checkout(entry, version, tag_suffix)?;
                 let targets = if spec.targets().is_empty() {
                     entry.targets.iter().map(|target| target.to_string()).collect()
                 } else {
                     spec.targets().to_vec()
                 };
                 let fill = |value: &str| -> String {
-                    companion_dirs.iter().fold(value.to_owned(), |text, (companion, dir)| {
-                        text.replace(&format!("{{source:{companion}}}"), &dir.to_string_lossy().replace('\\', "/"))
+                    extra_sources.iter().fold(value.to_owned(), |text, (source, dir)| {
+                        text.replace(&format!("{{source:{source}}}"), &dir.to_string_lossy().replace('\\', "/"))
                     })
                 };
-                let mut options: Vec<(String, String)> = entry.options.iter().map(|(key, value)| (key.to_string(), fill(value))).collect();
+                let preset = entry.options.iter().chain(components.iter().flat_map(|component| component.options));
+                let mut options: Vec<(String, String)> = preset.map(|(key, value)| (key.to_string(), fill(value))).collect();
                 options.extend(spec.options());
                 links.extend(self.add_external(ExternalDep { name: name.to_owned(), source_dir, targets, options })?);
                 Ok(links)
@@ -282,19 +344,28 @@ impl Resolver<'_> {
         let links = |targets: &[String]| -> Vec<Link> {
             targets.iter().map(|target| Link { target: target.clone(), private: false, local: false }).collect()
         };
-        if let Some(existing) = self.externals.iter().find(|existing| existing.name == dep.name) {
-            if existing.source_dir != dep.source_dir {
-                bail!(
-                    "`{}` is required from two different sources ({} and {}), make every project use the same version",
-                    dep.name,
-                    existing.source_dir.display(),
-                    dep.source_dir.display()
-                );
-            }
-            return Ok(links(&existing.targets));
+        let Some(existing) = self.externals.iter_mut().find(|existing| existing.name == dep.name) else {
+            let found = links(&dep.targets);
+            self.externals.push(dep);
+            return Ok(found);
+        };
+        if existing.source_dir != dep.source_dir {
+            bail!(
+                "`{}` is required from two different sources ({} and {}), make every project ask for the same version and components",
+                dep.name,
+                existing.source_dir.display(),
+                dep.source_dir.display()
+            );
         }
-        let found = links(&dep.targets);
-        self.externals.push(dep);
-        Ok(found)
+        for (key, value) in dep.options {
+            match existing.options.iter().find(|(existing_key, _)| *existing_key == key) {
+                Some((_, existing_value)) if *existing_value != value => {
+                    bail!("`{}` gets {key} = {existing_value} from one project and {key} = {value} from another", dep.name)
+                }
+                Some(_) => {}
+                None => existing.options.push((key, value)),
+            }
+        }
+        Ok(links(&existing.targets))
     }
 }

@@ -31,6 +31,8 @@ pub struct AddArgs {
     pub path: Option<String>,
     #[arg(long = "target", help = "CMake target to link, repeat for several (defaults to the library name)")]
     pub targets: Vec<String>,
+    #[arg(long, value_delimiter = ',', help = "Optional parts of a built-in library, such as --components glfw,opengl3 for imgui")]
+    pub components: Vec<String>,
     #[arg(long, help = "Only link it into tests, under [dev-dependencies]")]
     pub dev: bool,
 }
@@ -87,17 +89,31 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
 
     if args.git.is_none() && args.path.is_none() {
         let (entry, version) = resolve_registry_version(name, requested)?;
-        let item = if args.targets.is_empty() {
+        for component in &args.components {
+            if entry.component(component).is_none() {
+                bail!("`{}` has no component `{component}`, run `kiln list` to see them", entry.name);
+            }
+        }
+        let item = if args.targets.is_empty() && args.components.is_empty() {
             toml_edit::value(version.as_str())
         } else {
             let mut table = toml_edit::InlineTable::new();
             table.insert("version", version.as_str().into());
-            table.insert("targets", string_array(&args.targets));
+            if !args.targets.is_empty() {
+                table.insert("targets", string_array(&args.targets));
+            }
+            if !args.components.is_empty() {
+                table.insert("components", string_array(&args.components));
+            }
             toml_edit::Item::Value(table.into())
         };
         let section = if args.dev || entry.dev { DEV_DEPENDENCIES } else { DEPENDENCIES };
         manifest::set_dependency(&root, section, entry.name, item)?;
         ui::status("Added", &format!("{} {version}{}", entry.name, section_note(section)));
+        warn_missing_requirements(&project, entry, &args.components);
+        if args.components.is_empty() && !entry.components.is_empty() {
+            ui::status("Hint", &format!("pick parts of {} with --components, from {}", entry.name, entry.component_names().join(", ")));
+        }
         return Ok(());
     }
 
@@ -132,6 +148,15 @@ pub fn add(cwd: &Path, args: &AddArgs) -> Result<()> {
         ui::warn(&format!("linking the CMake target `{name}`, pass --target if the library names its target differently"));
     }
     Ok(())
+}
+
+fn warn_missing_requirements(project: &Project, entry: &RegistryEntry, components: &[String]) {
+    let declared = |needed: &str| project.members.iter().any(|member| member.manifest.find_dependency(needed).is_some());
+    for component in components.iter().filter_map(|name| entry.component(name)) {
+        for needed in component.requires.iter().filter(|needed| !declared(needed)) {
+            ui::warn(&format!("the `{}` component needs `{needed}` too, add it with `kiln add {needed}`", component.name));
+        }
+    }
 }
 
 pub fn remove(cwd: &Path, name: &str) -> Result<()> {
@@ -249,10 +274,17 @@ pub fn clean(cwd: &Path) -> Result<()> {
 
 pub fn list() {
     println!("Built-in libraries (add with `kiln add <name>` or `kiln add <name>@<version>`):\n");
-    for entry in REGISTRY.iter().filter(|entry| !entry.hidden) {
-        println!("  {:<8} {}", entry.name, entry.description);
+    let shown: Vec<&RegistryEntry> = REGISTRY.iter().filter(|entry| !entry.hidden).collect();
+    let width = shown.iter().map(|entry| entry.name.len()).max().unwrap_or(0);
+    for entry in shown {
+        println!("  {:<width$}  {}", entry.name, entry.description);
+        let component_width = entry.components.iter().map(|component| component.name.len()).max().unwrap_or(0);
+        for component in entry.components {
+            println!("  {:<width$}    {:<component_width$}  {}", "", component.name, component.description);
+        }
     }
-    println!("\nAny other CMake project works with `kiln add <name> --git <url> --target <cmake target>`.");
+    println!("\nPick components with `kiln add <name> --components a,b` or `components = [\"a\", \"b\"]` in kiln.toml.");
+    println!("Any other CMake project works with `kiln add <name> --git <url> --target <cmake target>`.");
 }
 
 pub fn update(cwd: &Path, only: Option<&str>) -> Result<()> {

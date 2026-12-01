@@ -74,13 +74,36 @@ Every setting shows its current value or what it defaults to, with a line of hel
 
 ## Built-in libraries
 
-`raylib`, `sdl3`, `glfw`, `vulkan`, `glm`, `fmt`, `spdlog`, `entt`, `json` (nlohmann), `box2d`, `box3d`, `jolt`, and the test frameworks `doctest`, `catch2` and `googletest`.
+`raylib`, `sdl3`, `glfw`, `vulkan`, `imgui`, `glm`, `fmt`, `spdlog`, `entt`, `json` (nlohmann), `box2d`, `box3d`, `jolt`, and the test frameworks `doctest`, `catch2` and `googletest`.
 
 `vulkan` brings the Khronos Vulkan headers and volk at the same SDK version, so Vulkan works without installing the SDK: call `volkInitialize()` once, then use Vulkan as usual. `kiln update vulkan` moves both together.
 
 Each one knows its git URL, release tag format, CMake target and the options that keep its tests and examples out of your build. Adding a library outside this list takes one `--git` command, and adding one to the list is one entry in `src/registry.rs`.
 
 raylib bundles its own copy of glfw, so use one or the other in a program, not both.
+
+### Components
+
+Some libraries come in parts you choose. Dear ImGui has no build of its own, so kiln supplies one, and its backends are components:
+
+```powershell
+kiln add glfw
+kiln add vulkan
+kiln add imgui --components docking,glfw,vulkan
+```
+
+```toml
+imgui = { version = "1.93.1", components = ["docking", "glfw", "vulkan"] }
+```
+
+| imgui component | What it adds |
+|---|---|
+| `docking` | The docking branch, with dockable windows and multiple viewports. |
+| `glfw`, `sdl3`, `win32` | A platform backend. `glfw` and `sdl3` need those libraries in the build too. |
+| `opengl3`, `vulkan`, `sdlgpu3`, `sdlrenderer3`, `dx11`, `dx12` | A renderer. `vulkan` goes through kiln's `vulkan`, so it needs no SDK. |
+| `raylib` | rlImGui, which draws ImGui with raylib. |
+
+Everything links through the one `imgui::imgui` target, with `imgui_stdlib.h` for `std::string` widgets included. The Windows backends are skipped on other platforms, so one `kiln.toml` works everywhere. When several projects in a build use imgui, they get every component any of them asks for, and `kiln list` shows the components of each library.
 
 ## kiln.toml
 
