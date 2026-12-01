@@ -1,9 +1,11 @@
-use crate::builder::{self, Goal, Profile};
+use crate::builder::{self, BuildOptions, Goal};
 use crate::cmake_gen;
+use crate::config;
 use crate::fetch;
 use crate::manifest::{self, DependencySpec, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
 use crate::registry::{self, RegistryEntry, REGISTRY};
 use crate::resolve;
+use crate::toolchain;
 use crate::ui;
 use anyhow::{bail, Context, Result};
 use std::fs;
@@ -127,14 +129,14 @@ fn section_note(section: &str) -> &'static str {
     }
 }
 
-pub fn build(cwd: &Path, profile: Profile) -> Result<()> {
+pub fn build(cwd: &Path, options: &BuildOptions) -> Result<()> {
     let root = manifest::find_root(cwd)?;
     let manifest = manifest::load(&root)?;
-    builder::build(&root, &manifest, profile, Goal::Program)?;
+    builder::build(&root, &manifest, options, Goal::Program)?;
     Ok(())
 }
 
-pub fn test(cwd: &Path, profile: Profile, filter: Option<&str>, args: &[String]) -> Result<ExitCode> {
+pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[String]) -> Result<ExitCode> {
     let root = manifest::find_root(cwd)?;
     let manifest = manifest::load(&root)?;
     let layout = cmake_gen::test_layout(&root);
@@ -146,7 +148,7 @@ pub fn test(cwd: &Path, profile: Profile, filter: Option<&str>, args: &[String])
     if let (Some(wanted), true, false) = (filter, selected.is_empty(), layout.tests.is_empty()) {
         bail!("no test in tests/ has `{wanted}` in its name");
     }
-    let binary_dir = builder::build(&root, &manifest, profile, Goal::Tests)?;
+    let binary_dir = builder::build(&root, &manifest, options, Goal::Tests)?;
 
     let mut failed = Vec::new();
     for test in &selected {
@@ -174,13 +176,13 @@ pub fn test(cwd: &Path, profile: Profile, filter: Option<&str>, args: &[String])
     }
 }
 
-pub fn run(cwd: &Path, profile: Profile, args: &[String]) -> Result<ExitCode> {
+pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCode> {
     let root = manifest::find_root(cwd)?;
     let manifest = manifest::load(&root)?;
     if manifest.package.kind == Kind::Lib {
         bail!("`{}` is a library, there is nothing to run (use `kiln build`)", manifest.package.name);
     }
-    let binary_dir = builder::build(&root, &manifest, profile, Goal::Program)?;
+    let binary_dir = builder::build(&root, &manifest, options, Goal::Program)?;
     let executable = builder::executable_path(&binary_dir, &manifest);
     let shown = executable.strip_prefix(&root).unwrap_or(&executable);
     ui::status("Running", &shown.display().to_string());
@@ -255,4 +257,132 @@ pub fn update(cwd: &Path, only: Option<&str>) -> Result<()> {
         ui::status("Unchanged", "dependencies are already on their newest release");
     }
     Ok(())
+}
+
+#[derive(clap::Subcommand)]
+pub enum ToolchainAction {
+    #[command(about = "Show every compiler kiln can use, with its version and C++26 reflection support")]
+    List,
+    #[command(about = "Register a GCC or clang build, such as a trunk build, under a name")]
+    Add {
+        #[arg(help = "Name to use with compiler = \"<name>\" or --compiler <name>")]
+        name: String,
+        #[arg(help = "The g++ or clang++ executable, or the folder (or its bin folder) holding it")]
+        path: PathBuf,
+    },
+    #[command(about = "Forget a registered toolchain")]
+    Remove { name: String },
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+pub fn toolchain(action: &ToolchainAction) -> Result<()> {
+    match action {
+        ToolchainAction::List => {
+            let listings = toolchain::listings()?;
+            if listings.is_empty() {
+                println!("No compilers found. Install GCC, clang or Visual Studio, or register one with `kiln toolchain add`.");
+                return Ok(());
+            }
+            let width = listings.iter().map(|listing| listing.name.len()).max().unwrap_or(4).max(4);
+            println!("{:<width$}  REFLECTION  VERSION", "NAME");
+            for listing in &listings {
+                println!("{:<width$}  {:<10}  {}", listing.name, yes_no(listing.reflection), listing.version);
+                if listing.location != "PATH" && listing.location != "Visual Studio" {
+                    println!("{:<width$}              {}", "", listing.location);
+                }
+            }
+            println!("\nUse one with compiler = \"<name>\" under [build] in kiln.toml, or --compiler <name> for a single build.");
+            Ok(())
+        }
+        ToolchainAction::Add { name, path } => {
+            if toolchain::BUILT_IN_NAMES.contains(&name.as_str()) {
+                bail!("`{name}` is a built-in compiler name, pick another one such as `{name}-trunk`");
+            }
+            manifest::validate_name(name).context("toolchain names follow the same rules as project names")?;
+            let (entry, version) = toolchain::detect(path)?;
+            let reflection = toolchain::supports_reflection(&entry.cxx)?;
+            config::add_toolchain(name, &entry)?;
+            ui::status("Added", &format!("toolchain `{name}`"));
+            eprintln!("             {version}");
+            eprintln!("             {} {}", entry.family.as_str(), entry.cxx);
+            eprintln!("             C++26 reflection {}", if reflection { "supported" } else { "not supported" });
+            Ok(())
+        }
+        ToolchainAction::Remove { name } => {
+            if !config::remove_toolchain(name)? {
+                bail!("no toolchain named `{name}` is registered, see `kiln toolchain list`");
+            }
+            ui::status("Removed", &format!("toolchain `{name}`"));
+            Ok(())
+        }
+    }
+}
+
+const FORMATTED_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "ipp"];
+
+fn collect_formattable(dir: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_formattable(&path, found);
+        } else if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| FORMATTED_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+        {
+            found.push(path);
+        }
+    }
+}
+
+pub fn fmt(cwd: &Path, check: bool) -> Result<ExitCode> {
+    let root = manifest::find_root(cwd)?;
+    if !toolchain::runs("clang-format") {
+        bail!("`clang-format` was not found on PATH, it comes with LLVM (`winget install LLVM.LLVM`) or your package manager");
+    }
+    let mut files = Vec::new();
+    for dir in ["src", "include", "tests"] {
+        collect_formattable(&root.join(dir), &mut files);
+    }
+    files.sort();
+    if files.is_empty() {
+        ui::status("Formatted", "nothing, there are no source files yet");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mode: &[&str] = if check { &["--dry-run", "--Werror"] } else { &["-i"] };
+    let mut clean = true;
+    for chunk in files.chunks(64) {
+        let status = Command::new("clang-format")
+            .args(mode)
+            .args(chunk)
+            .current_dir(&root)
+            .status()
+            .context("failed to run clang-format")?;
+        clean &= status.success();
+    }
+    match (check, clean) {
+        (false, true) => {
+            ui::status("Formatted", &format!("{} files", files.len()));
+            Ok(ExitCode::SUCCESS)
+        }
+        (false, false) => bail!("clang-format failed, see the output above"),
+        (true, true) => {
+            ui::status("Checked", &format!("{} files are formatted", files.len()));
+            Ok(ExitCode::SUCCESS)
+        }
+        (true, false) => {
+            ui::error("some files need formatting, run `kiln fmt` to fix them");
+            Ok(ExitCode::FAILURE)
+        }
+    }
 }

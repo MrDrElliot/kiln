@@ -1,4 +1,4 @@
-use crate::manifest::{BuildSettings, Kind, Lang, Manifest, Package};
+use crate::manifest::{Kind, Lang, Manifest, Package};
 use crate::resolve::Graph;
 use std::fmt::Write;
 use std::fs;
@@ -14,6 +14,16 @@ if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   if(KILN_HAS_UNALIGNED_VECTOR_MOVE)
     add_compile_options("-Wa,-muse-unaligned-vector-move")
   endif()
+endif()
+"#;
+
+const REFLECTION_CHECK: &str = r#"
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-std=c++26 -freflection")
+check_cxx_source_compiles("constexpr auto kiln_probe = ^^int;\nint main() { return 0; }" KILN_HAS_REFLECTION)
+unset(CMAKE_REQUIRED_FLAGS)
+if(NOT KILN_HAS_REFLECTION)
+  message(FATAL_ERROR "reflection = true needs a compiler with C++26 reflection (GCC 16 or newer), and ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} does not have it. Run `kiln toolchain list` to see which compilers do.")
 endif()
 "#;
 
@@ -110,6 +120,9 @@ pub fn generate(root: &Path, manifest: &Manifest, graph: &Graph, tests: &TestLay
     out.push_str("set(CMAKE_MSVC_RUNTIME_LIBRARY \"MultiThreaded$<$<CONFIG:Debug>:Debug>\" CACHE INTERNAL \"\")\n");
     out.push_str("set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)\n");
     out.push_str(MINGW_AVX_WORKAROUND);
+    if manifest.package.reflection || graph.local_libs.iter().any(|lib| lib.manifest.package.reflection) {
+        out.push_str(REFLECTION_CHECK);
+    }
 
     for dep in &graph.externals {
         out.push('\n');
@@ -144,8 +157,17 @@ fn emit_glob(out: &mut String, variable: &str, src: &Path) {
     let _ = writeln!(out, "file(GLOB_RECURSE {variable} CONFIGURE_DEPENDS {})", patterns.join(" "));
 }
 
-fn emit_compile_settings(out: &mut String, target: &str, build: &BuildSettings) {
+fn emit_compile_settings(out: &mut String, target: &str, root: &Path, manifest: &Manifest) {
+    let build = &manifest.build;
     let _ = writeln!(out, "set_target_properties({target} PROPERTIES CXX_EXTENSIONS OFF C_EXTENSIONS OFF)");
+    if let Some(pch) = &build.pch {
+        let header = root.join(pch).to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+        let entry = match manifest.package.lang {
+            Lang::Cpp => format!("\"$<$<COMPILE_LANGUAGE:CXX>:{header}>\""),
+            Lang::C => format!("\"{header}\""),
+        };
+        let _ = writeln!(out, "target_precompile_headers({target} PRIVATE {entry})");
+    }
     if build.warnings {
         let _ = writeln!(
             out,
@@ -170,6 +192,9 @@ fn emit_static_link(out: &mut String, target: &str, lang: Lang) {
 
 fn emit_usage(out: &mut String, target: &str, scope: &str, manifest: &Manifest, links: &[String]) {
     let _ = writeln!(out, "target_compile_features({target} {scope} {})", std_feature(&manifest.package));
+    if manifest.package.reflection {
+        let _ = writeln!(out, "target_compile_options({target} {scope} \"$<$<COMPILE_LANGUAGE:CXX>:-freflection>\")");
+    }
     if !links.is_empty() {
         let _ = writeln!(out, "target_link_libraries({target} {scope} {})", links.join(" "));
     }
@@ -193,7 +218,7 @@ fn emit_library(out: &mut String, root: &Path, manifest: &Manifest, links: &[Str
         if !defines.is_empty() {
             let _ = writeln!(out, "target_compile_definitions({name} PRIVATE {})", join_quoted(defines));
         }
-        emit_compile_settings(out, name, &manifest.build);
+        emit_compile_settings(out, name, root, manifest);
     } else {
         let _ = writeln!(out, "add_library({name} INTERFACE)");
         let _ = writeln!(out, "target_include_directories({name} INTERFACE {})", quote_path(&include));
@@ -230,7 +255,7 @@ fn emit_program(out: &mut String, root: &Path, manifest: &Manifest, links: &[Str
             let _ = writeln!(out, "list(REMOVE_ITEM {sources} {})", quote_path(main));
             let _ = writeln!(out, "add_library({core} OBJECT ${{{sources}}})");
             let _ = writeln!(out, "target_link_libraries({core} PUBLIC {usage})");
-            emit_compile_settings(out, &core, &manifest.build);
+            emit_compile_settings(out, &core, root, manifest);
             let _ = writeln!(out, "add_executable({name} {})", quote_path(main));
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {core})");
         }
@@ -239,7 +264,7 @@ fn emit_program(out: &mut String, root: &Path, manifest: &Manifest, links: &[Str
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {usage})");
         }
     }
-    emit_compile_settings(out, name, &manifest.build);
+    emit_compile_settings(out, name, root, manifest);
     emit_static_link(out, name, manifest.package.lang);
     if has_core {
         core
@@ -275,7 +300,7 @@ fn emit_tests(out: &mut String, root: &Path, manifest: &Manifest, base: &str, te
         let mut links = vec![base.to_owned()];
         links.extend(test_links.iter().cloned());
         let _ = writeln!(out, "target_link_libraries({target} PRIVATE {})", links.join(" "));
-        emit_compile_settings(out, &target, &manifest.build);
+        emit_compile_settings(out, &target, root, manifest);
         emit_static_link(out, &target, manifest.package.lang);
         let _ = writeln!(out, "add_dependencies(kiln_tests {target})");
     }

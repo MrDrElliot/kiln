@@ -16,6 +16,12 @@ pub struct NewOptions {
     pub c: bool,
     #[arg(long, value_delimiter = ',', help = "Built-in libraries to add, such as --with raylib,glm")]
     pub with: Vec<String>,
+    #[arg(long, help = "Language standard, such as 20 or 26 (defaults to C++23 or C17)")]
+    pub std: Option<u32>,
+    #[arg(long, conflicts_with = "c", help = "Turn on C++26 reflection and start from a reflection example")]
+    pub reflection: bool,
+    #[arg(long, help = "Compiler or toolchain to write into [build], such as msvc or gcc-trunk")]
+    pub compiler: Option<String>,
 }
 
 impl NewOptions {
@@ -47,11 +53,71 @@ impl NewOptions {
 
 const GITIGNORE_LINES: &[&str] = &["/target", "/compile_commands.json", "/.cache"];
 
+const CLANG_FORMAT: &str = "BasedOnStyle: LLVM
+BreakBeforeBraces: Allman
+IndentWidth: 4
+ColumnLimit: 120
+AllowShortFunctionsOnASingleLine: Empty
+NamespaceIndentation: All
+FixNamespaceComments: false
+AlwaysBreakTemplateDeclarations: Yes
+PointerAlignment: Left
+";
+
 const CPP_MAIN: &str = r#"#include <print>
 
 int main()
 {
     std::println("Hello from @NAME@!");
+}
+"#;
+
+const REFLECTION_MAIN: &str = r#"#include <meta>
+#include <print>
+#include <string_view>
+
+enum class Color
+{
+    Red,
+    Green,
+    Blue,
+};
+
+struct Player
+{
+    int health;
+    float speed;
+    bool alive;
+};
+
+template <typename E>
+constexpr std::string_view enum_name(E value)
+{
+    template for (constexpr auto enumerator : std::define_static_array(std::meta::enumerators_of(^^E)))
+    {
+        if (value == [:enumerator:])
+        {
+            return std::meta::identifier_of(enumerator);
+        }
+    }
+    return "<unknown>";
+}
+
+template <typename T>
+void print_fields(const T& object)
+{
+    constexpr auto context = std::meta::access_context::unchecked();
+    template for (constexpr auto member : std::define_static_array(std::meta::nonstatic_data_members_of(^^T, context)))
+    {
+        std::println("  {} = {}", std::meta::identifier_of(member), object.[:member:]);
+    }
+}
+
+int main()
+{
+    std::println("Hello from @NAME@, the favorite color is {}", enum_name(Color::Green));
+    std::println("Player fields:");
+    print_fields(Player{100, 4.5f, true});
 }
 "#;
 
@@ -183,14 +249,19 @@ fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&RegistryEnt
     if options.kind() == Kind::Lib {
         text.push_str("kind = \"lib\"\n");
     }
-    let standard = match options.lang() {
+    let default_standard = match options.lang() {
+        Lang::Cpp if options.reflection => 26,
         Lang::Cpp => 23,
         Lang::C => {
             text.push_str("lang = \"c\"\n");
             17
         }
     };
-    text.push_str(&format!("std = {standard}\n\n[dependencies]\n"));
+    let _ = writeln!(text, "std = {}", options.std.unwrap_or(default_standard));
+    if options.reflection {
+        text.push_str("reflection = true\n");
+    }
+    text.push_str("\n[dependencies]\n");
     let lines = |dev: bool| -> String {
         let mut section = String::new();
         for (entry, version) in dependencies.iter().filter(|(entry, _)| entry.dev == dev) {
@@ -202,6 +273,9 @@ fn manifest_text(name: &str, options: &NewOptions, dependencies: &[(&RegistryEnt
     let dev_lines = lines(true);
     if !dev_lines.is_empty() {
         text.push_str(&format!("\n[dev-dependencies]\n{dev_lines}"));
+    }
+    if let Some(compiler) = &options.compiler {
+        let _ = write!(text, "\n[build]\ncompiler = \"{compiler}\"\n");
     }
     text
 }
@@ -218,6 +292,7 @@ fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[
         (Kind::Bin, lang) => {
             let template = match (uses_raylib, lang) {
                 (true, _) => RAYLIB_MAIN,
+                (false, Lang::Cpp) if options.reflection => REFLECTION_MAIN,
                 (false, Lang::Cpp) => CPP_MAIN,
                 (false, Lang::C) => C_MAIN,
             };
@@ -234,6 +309,7 @@ fn write_project(root: &Path, name: &str, options: &NewOptions, dependencies: &[
         }
     }
 
+    write_new(&root.join(".clang-format"), CLANG_FORMAT)?;
     update_gitignore(root)?;
     init_git(root);
     Ok(())

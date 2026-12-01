@@ -36,6 +36,8 @@ pub struct Package {
     #[serde(default)]
     pub lang: Lang,
     pub std: Option<u32>,
+    #[serde(default)]
+    pub reflection: bool,
 }
 
 impl Package {
@@ -75,11 +77,12 @@ pub struct BuildSettings {
     pub flags: Vec<String>,
     #[serde(default)]
     pub libs: Vec<String>,
+    pub pch: Option<String>,
 }
 
 impl Default for BuildSettings {
     fn default() -> Self {
-        Self { compiler: None, warnings: true, defines: Vec::new(), flags: Vec::new(), libs: Vec::new() }
+        Self { compiler: None, warnings: true, defines: Vec::new(), flags: Vec::new(), libs: Vec::new(), pch: None }
     }
 }
 
@@ -210,6 +213,9 @@ pub fn parse(text: &str) -> Result<Manifest> {
     if !allowed.contains(&standard) {
         bail!("std = {standard} is not a known standard for this language, use one of {allowed:?}");
     }
+    if manifest.package.reflection && (manifest.package.lang != Lang::Cpp || standard < 26) {
+        bail!("reflection = true needs a C++ project with std = 26");
+    }
     Ok(manifest)
 }
 
@@ -305,6 +311,8 @@ mod tests {
         assert!(parse("[package]\nname = \"test\"").is_err());
         assert!(parse("[package]\nname = \"ok\"\nstd = 19").is_err());
         assert!(parse("[package]\nname = \"ok\"\nlang = \"c\"\nstd = 17").is_ok());
+        assert!(parse("[package]\nname = \"ok\"\nreflection = true").is_err());
+        assert!(parse("[package]\nname = \"ok\"\nstd = 26\nreflection = true").is_ok());
     }
 
     #[test]

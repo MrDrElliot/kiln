@@ -24,7 +24,7 @@ On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or
 
 | Command | What it does |
 |---|---|
-| `kiln new <name>` | Create a project in a new folder. `--lib` for a static library, `--c` for C, `--with raylib,glm` to add libraries. |
+| `kiln new <name>` | Create a project in a new folder. `--lib` for a static library, `--c` for C, `--with raylib,glm` to add libraries, `--std 26` for a standard, `--reflection` for a C++26 reflection starter, `--compiler msvc` to pick a compiler. |
 | `kiln init` | Same as `new`, in the current folder. |
 | `kiln add <lib>` | Add a built-in library at its newest release. `kiln add raylib@5` picks the newest 5.x. |
 | `kiln add <name> --git <url> --target <cmake target>` | Add any CMake project from git. Also takes `--tag`, `--branch` or `--rev`. |
@@ -34,6 +34,10 @@ On Windows kiln uses MinGW GCC when `g++` is on PATH. Set `compiler = "msvc"` or
 | `kiln build` | Build into `target/debug` (alias `b`). `--release` builds into `target/release`. |
 | `kiln run` | Build and run (alias `r`). `kiln run --release -- arg1 arg2` passes arguments. The program runs from the project folder, so relative paths like `assets/player.png` work. |
 | `kiln test` | Build and run every test program in `tests/` (alias `t`). `kiln test math` runs only tests with `math` in the file name. |
+| `kiln build --compiler <name>` | Build, run or test with another compiler just this once. Its output goes to `target/<name>/`, so switching back costs nothing. |
+| `kiln fmt` | Format `src/`, `include/` and `tests/` with clang-format. `--check` only reports. |
+| `kiln toolchain list` | Show every compiler kiln can use, its version and whether it supports C++26 reflection. |
+| `kiln toolchain add <name> <path>` | Register a GCC or clang build, such as a trunk build, by its folder or its `g++`/`clang++`. |
 | `kiln update` | Move built-in libraries to their newest release. `kiln update raylib` for one. |
 | `kiln list` | Show the built-in libraries. |
 | `kiln clean` | Delete `target/`. |
@@ -55,6 +59,7 @@ version = "0.1.0"
 kind = "bin"        # or "lib"
 lang = "cpp"        # or "c"
 std = 23            # C++ 11 to 26, or C 99, 11, 17, 23
+reflection = false  # C++26 reflection, needs std = 26
 
 [dependencies]
 raylib = "6.2"
@@ -66,7 +71,8 @@ jolt = { version = "5.7.0", options = { DOUBLE_PRECISION = true } }
 doctest = "2.5.3"   # only linked into tests
 
 [build]
-compiler = "gcc"    # "gcc", "clang", "msvc" or "default" (let CMake choose)
+compiler = "gcc"    # "gcc", "clang", "msvc", "default" or a name from `kiln toolchain list`
+pch = "src/pch.hpp" # precompiled header for the project's own code
 warnings = true     # -Wall -Wextra, or /W4 on MSVC
 defines = ["GAME_DEBUG=1"]
 flags = ["-march=native"]
@@ -87,6 +93,36 @@ mygame/
 ```
 
 A library's `include/` folder is visible to everything that depends on it, so `#include "engine/engine.hpp"` works in a game that adds `engine` by path.
+
+## Compilers and toolchains
+
+`gcc`, `clang` and `msvc` mean the compilers on PATH (and Visual Studio for `msvc`). Any other GCC or clang build, such as GCC trunk built from source, gets a name of its own:
+
+```powershell
+kiln toolchain add gcc-trunk C:\gcc-trunk
+kiln toolchain list
+```
+
+```
+NAME       REFLECTION  VERSION
+gcc        yes         g++ (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r1) 16.1.0
+clang      no          clang version 21.0.0git
+msvc       no          Visual Studio Community 2026 18.7.2
+gcc-trunk  yes         g++ (GCC) 17.0.0 20261130 (experimental)
+                       C:/gcc-trunk/bin/g++.exe
+```
+
+Use it in a project with `compiler = "gcc-trunk"` under `[build]`, or for one build with `kiln run --compiler gcc-trunk`. Registered toolchains live in `~/.kiln/config.toml`. On Linux, programs built with a registered GCC get an rpath to that GCC's `libstdc++`, so they run without the system one getting in the way.
+
+## C++26 reflection
+
+```powershell
+kiln new inspect --reflection
+cd inspect
+kiln run
+```
+
+That sets `std = 26` and `reflection = true`, and starts you with a program that turns enum values into names and prints a struct's fields, all through `^^T`, `template for` and `std::meta`. kiln adds `-freflection` and checks at configure time that the compiler really supports reflection, so an older compiler stops with a clear message instead of pages of template errors. GCC 16 and newer support it.
 
 ## Tests
 
@@ -117,3 +153,4 @@ doctest and Catch2 bring their own `main()`, so a test file only holds test case
 - For MSVC, kiln runs Visual Studio's `vcvars64.bat` once per build folder and caches the environment it sets up. For clang targeting MSVC it does the same, and links with Visual Studio's `link.exe` when LLVM's `lld-link` is not installed.
 - Two MinGW GCC problems are handled for you. `std::print` needs `libstdc++exp`, and GCC's 16-byte stack alignment makes AVX code from libraries like Jolt crash at random, which kiln avoids with `-Wa,-muse-unaligned-vector-move`.
 - `compile_commands.json` from the last build is copied to the project folder for clangd.
+- `kiln new` writes a `.clang-format` (Allman braces, 4-space indent, 120 columns) that kiln's own templates already follow. Edit it to taste, kiln never overwrites it.

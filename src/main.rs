@@ -1,16 +1,18 @@
 mod builder;
 mod cmake_gen;
 mod commands;
+mod config;
 mod fetch;
 mod manifest;
 mod msvc;
 mod registry;
 mod resolve;
 mod scaffold;
+mod toolchain;
 mod ui;
 
 use anyhow::Result;
-use builder::Profile;
+use builder::BuildOptions;
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
 
@@ -42,13 +44,13 @@ enum Command {
     Remove { name: String },
     #[command(alias = "b", about = "Compile the project")]
     Build {
-        #[arg(short, long, help = "Build with optimizations")]
-        release: bool,
+        #[command(flatten)]
+        options: BuildOptions,
     },
     #[command(alias = "r", about = "Build and run the project's executable")]
     Run {
-        #[arg(short, long, help = "Build with optimizations")]
-        release: bool,
+        #[command(flatten)]
+        options: BuildOptions,
         #[arg(last = true, help = "Arguments passed to the program after --")]
         args: Vec<String>,
     },
@@ -56,10 +58,15 @@ enum Command {
     Test {
         #[arg(help = "Only run tests whose file name contains this")]
         filter: Option<String>,
-        #[arg(short, long, help = "Build with optimizations")]
-        release: bool,
+        #[command(flatten)]
+        options: BuildOptions,
         #[arg(last = true, help = "Arguments passed to each test program after --")]
         args: Vec<String>,
+    },
+    #[command(about = "Format src/, include/ and tests/ with clang-format")]
+    Fmt {
+        #[arg(long, help = "Only report files that need formatting")]
+        check: bool,
     },
     #[command(about = "Delete the target folder")]
     Clean,
@@ -67,6 +74,11 @@ enum Command {
     List,
     #[command(about = "Move built-in dependencies to their newest release")]
     Update { name: Option<String> },
+    #[command(about = "List, add or remove compilers, such as a GCC trunk build")]
+    Toolchain {
+        #[command(subcommand)]
+        action: commands::ToolchainAction,
+    },
 }
 
 fn main() -> ExitCode {
@@ -86,14 +98,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Init { name, options } => scaffold::init_project(&cwd, name.as_deref(), &options)?,
         Command::Add(args) => commands::add(&cwd, &args)?,
         Command::Remove { name } => commands::remove(&cwd, &name)?,
-        Command::Build { release } => commands::build(&cwd, Profile::from_release(release))?,
-        Command::Run { release, args } => return commands::run(&cwd, Profile::from_release(release), &args),
-        Command::Test { filter, release, args } => {
-            return commands::test(&cwd, Profile::from_release(release), filter.as_deref(), &args)
-        }
+        Command::Build { options } => commands::build(&cwd, &options)?,
+        Command::Run { options, args } => return commands::run(&cwd, &options, &args),
+        Command::Test { filter, options, args } => return commands::test(&cwd, &options, filter.as_deref(), &args),
+        Command::Fmt { check } => return commands::fmt(&cwd, check),
         Command::Clean => commands::clean(&cwd)?,
         Command::List => commands::list(),
         Command::Update { name } => commands::update(&cwd, name.as_deref())?,
+        Command::Toolchain { action } => commands::toolchain(&action)?,
     }
     Ok(ExitCode::SUCCESS)
 }
