@@ -11,6 +11,7 @@ mod postbuild;
 mod profile;
 mod project;
 mod registry;
+mod report;
 mod resolve;
 mod scaffold;
 mod sources;
@@ -79,7 +80,10 @@ enum Command {
     #[command(about = "Delete the target folder")]
     Clean,
     #[command(about = "Show the libraries kiln knows by name")]
-    List,
+    List {
+        #[arg(long, help = "Print the list as JSON for editors and scripts")]
+        json: bool,
+    },
     #[command(about = "Move built-in dependencies to their newest release")]
     Update { name: Option<String> },
     #[command(about = "List, add or remove compilers, such as a GCC trunk build")]
@@ -91,6 +95,8 @@ enum Command {
     Info {
         #[command(flatten)]
         options: BuildOptions,
+        #[arg(long, help = "Print the details as JSON for editors and scripts")]
+        json: bool,
     },
     #[command(about = "List, add, change or remove build profiles")]
     Profile {
@@ -128,10 +134,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Test { filter, options, args } => return commands::test(&cwd, &options, filter.as_deref(), &args),
         Command::Fmt { check } => return commands::fmt(&cwd, check),
         Command::Clean => commands::clean(&cwd)?,
-        Command::List => commands::list(),
+        Command::List { json: true } => println!("{}", report::libraries()?),
+        Command::List { json: false } => commands::list(),
         Command::Update { name } => commands::update(&cwd, name.as_deref())?,
         Command::Toolchain { action } => commands::toolchain(&action)?,
-        Command::Info { options } => commands::info(&cwd, &options)?,
+        Command::Info { options, json: true } => println!("{}", report::info(&cwd, &options)?),
+        Command::Info { options, json: false } => commands::info(&cwd, &options)?,
         Command::Profile { action } => configure::profile(&cwd, &action)?,
         Command::Feature { action } => configure::feature(&cwd, &action)?,
         Command::Ui => tui::run(&cwd)?,

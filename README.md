@@ -415,6 +415,12 @@ TEST_CASE("add works")
 
 doctest and Catch2 bring their own `main()`, so a test file only holds test cases. A plain `int main()` that returns non-zero on failure works too.
 
+## Editors
+
+`kiln info --json` and `kiln list --json` print the project and the built-in libraries as JSON, so editor plugins and scripts read real data instead of parsing text. `kiln info --json` takes the same `--profile`, `-F` and `--compiler` options as a build and reports the projects, profiles, features with their state, and registered toolchains.
+
+A Neovim plugin built on them lives in the nvim-config repository as `kiln.nvim`. It puts kiln under `<leader>k`: `kiln ui` in a floating window that keeps its state when hidden, build, run and test with compiler errors from GCC, clang and MSVC in the quickfix list, and pickers for the profile, features, compiler and new dependencies.
+
 ## How it works
 
 - kiln writes a CMake project to `target/kiln/CMakeLists.txt` from `kiln.toml` and builds it with Ninja. You never edit it, the same way you never write rustc commands with cargo.
