@@ -336,6 +336,7 @@ impl Session<'_> {
 
 pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goal: Goal) -> Result<BuildOutput> {
     let started = Instant::now();
+    project.require_members()?;
     require_tool("cmake", "`winget install Kitware.CMake` or your package manager")?;
     require_tool("ninja", "`winget install Ninja-build.Ninja` or your package manager")?;
     warn_ignored_member_settings(project);

@@ -118,7 +118,6 @@ impl Project {
             base_output_dir = base.output_dir;
             base_root = Some(base.root);
         }
-        let mut own = 0;
         for entry in &workspace.workspace.members {
             for member_root in expand_member(&root, entry)? {
                 let manifest = manifest::load(&member_root).with_context(|| format!("workspace member `{entry}`"))?;
@@ -127,11 +126,7 @@ impl Project {
                     bail!("two workspace members are named `{}`{origin}, every member needs its own name", manifest.package.name);
                 }
                 members.push(Member { root: member_root, manifest, inherited: false });
-                own += 1;
             }
-        }
-        if own == 0 && base_root.is_none() {
-            bail!("the workspace in {} has no members yet, create one there with `kiln new <name>`", root.display());
         }
         profiles.extend(workspace.profile);
         features.extend(workspace.features);
@@ -151,6 +146,13 @@ impl Project {
             base_output_dir,
             default_run: workspace.workspace.default_run,
         })
+    }
+
+    pub fn require_members(&self) -> Result<()> {
+        if self.own_members().next().is_none() {
+            bail!("the workspace in {} has no members yet, create one there with `kiln new <name>`", self.root.display());
+        }
+        Ok(())
     }
 
     pub fn build_root(&self) -> &Path {
@@ -214,6 +216,7 @@ impl Project {
     }
 
     pub fn runnable(&self, package: Option<&str>) -> Result<usize> {
+        self.require_members()?;
         let is_program = |index: usize| self.members[index].manifest.package.kind == Kind::Bin;
         if let Some(name) = package {
             let index = self.find_member(name)?;

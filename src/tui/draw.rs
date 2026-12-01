@@ -67,7 +67,10 @@ fn draw_tabs(frame: &mut Frame, app: &App, area: Rect) {
 fn draw_welcome(frame: &mut Frame, app: &App, area: Rect) {
     let text = vec![
         Line::from(""),
-        Line::from(Span::styled("There is no kiln.toml here yet.", Style::new().bold())),
+        Line::from(Span::styled(
+            if super::has_manifest_above(&app.cwd) { "The kiln.toml here could not be loaded, see the message below." } else { "There is no kiln.toml here yet." },
+            Style::new().bold(),
+        )),
         Line::from(""),
         Line::from(format!("Folder: {}", app.cwd.display())),
         Line::from(""),
@@ -93,6 +96,9 @@ fn draw_summary(frame: &mut Frame, app: &App, area: Rect) {
             Span::raw(format!("{kind:<16}")),
             Span::styled(format!("{deps} dependencies"), Style::new().fg(MUTED)),
         ]));
+    }
+    if project.members.is_empty() {
+        lines.push(Line::from(Span::styled("  No projects yet. Press a in the Workspace tab to create the first one.", Style::new().fg(MUTED))));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -121,6 +127,7 @@ fn draw_list(frame: &mut Frame, app: &App, area: Rect) {
         Tab::Profiles => "Press a to add a profile.",
         Tab::Features => "No features yet. Press a to add one.",
         Tab::Toolchains => "No compilers found. Press a to add one.",
+        Tab::Workspace => "No projects yet. Press a to create the first one.",
         _ => "",
     };
     let block = panel(app.tab.title(), focused);

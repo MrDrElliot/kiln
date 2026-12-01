@@ -463,6 +463,9 @@ pub fn info(cwd: &Path, options: &BuildOptions) -> Result<()> {
     println!("{heading} {}", project.root.display());
 
     println!("\nProjects:");
+    if project.members.is_empty() {
+        println!("  none yet, create one here with `kiln new <name>`");
+    }
     for member in &project.members {
         let kind = match member.manifest.package.kind {
             Kind::Bin => "program",

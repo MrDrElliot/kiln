@@ -204,6 +204,10 @@ fn run_external(args: &[String], dir: &Path) -> Result<bool> {
     Ok(status.success())
 }
 
+pub fn has_manifest_above(dir: &Path) -> bool {
+    dir.ancestors().any(|folder| folder.join(MANIFEST_NAME).is_file())
+}
+
 fn validate(root: &Path) -> Result<Project> {
     let project = Project::locate(root)?;
     for name in profile::profile_names(&project.profiles) {
@@ -246,9 +250,13 @@ impl App {
             Ok(project) => {
                 self.member = project.current.unwrap_or(0).min(project.members.len().saturating_sub(1));
                 self.cwd = dir.to_path_buf();
+                if project.members.is_empty() {
+                    self.tab = Tab::Workspace;
+                    self.focus = Focus::List;
+                }
                 self.project = Some(project);
             }
-            Err(_) if self.project.is_none() => {}
+            Err(_) if self.project.is_none() && !has_manifest_above(dir) => {}
             Err(error) => self.fail(format!("{error:#}")),
         }
         self.clamp();
@@ -266,7 +274,11 @@ impl App {
         let Some(project) = &self.project else {
             return vec![Tab::Overview];
         };
-        let mut tabs = vec![Tab::Overview, Tab::Project, Tab::Dependencies, Tab::Build, Tab::Profiles, Tab::Features, Tab::Toolchains];
+        let mut tabs = if project.members.is_empty() {
+            vec![Tab::Overview, Tab::Profiles, Tab::Features, Tab::Toolchains]
+        } else {
+            vec![Tab::Overview, Tab::Project, Tab::Dependencies, Tab::Build, Tab::Profiles, Tab::Features, Tab::Toolchains]
+        };
         if project.is_workspace {
             tabs.push(Tab::Workspace);
         }
@@ -399,11 +411,12 @@ impl App {
 
     pub fn form(&self) -> Option<(Vec<Field>, Location)> {
         let project = self.project.as_ref()?;
-        let member_file = self.member_file()?;
+        let member_file = self.member_file();
         let root_file = self.root_file()?;
         match self.tab {
             Tab::Overview | Tab::Toolchains => None,
             Tab::Project => {
+                let member_file = member_file?;
                 let mut fields = schema::PACKAGE_FIELDS.to_vec();
                 if !project.is_workspace {
                     fields.extend_from_slice(schema::SINGLE_PROJECT_EXTRA_FIELDS);
@@ -411,6 +424,7 @@ impl App {
                 Some((fields, Location { file: member_file, path: path_of(&["package"]) }))
             }
             Tab::Dependencies => {
+                let member_file = member_file?;
                 let (name, section) = self.dependency_names().into_iter().nth(self.list_index)?;
                 let document = doc::load(&member_file).ok()?;
                 let path = vec![section.to_owned(), name];
@@ -424,6 +438,7 @@ impl App {
                 Some((fields.to_vec(), Location { file: member_file, path }))
             }
             Tab::Build => {
+                let member_file = member_file?;
                 let (_, path) = self.build_scopes().into_iter().nth(self.list_index)?;
                 let fields: Vec<Field> = schema::BUILD_FIELDS
                     .iter()
@@ -1640,6 +1655,35 @@ description = \"verbose logs\"
         press(&mut app, &[KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' '), KeyCode::Enter]);
         let text = fs::read_to_string(dir.join(MANIFEST_NAME)).unwrap();
         assert!(text.contains("imgui = { version = \"1.93.1\", components = [\"docking\", \"glfw\"] }"), "{text}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_workspace_opens_and_offers_a_first_project() {
+        let dir = std::env::temp_dir().join(format!("kiln-tui-empty-workspace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(MANIFEST_NAME), "[workspace]\nmembers = []\n").unwrap();
+        let mut app = App::new(&dir);
+        assert_eq!(app.tab, Tab::Workspace);
+        assert_eq!(app.tabs(), [Tab::Overview, Tab::Profiles, Tab::Features, Tab::Toolchains, Tab::Workspace]);
+        let text = screen(&app, 110, 30);
+        assert!(text.contains("No projects yet. Press a to") && text.contains("Default program"), "{text}");
+        press(&mut app, &[KeyCode::Char('a')]);
+        type_text(&mut app, "chip8");
+        let mut outcome = app.handle_key(key(KeyCode::Enter));
+        while matches!(outcome, Outcome::Continue) && !matches!(app.mode, Mode::Normal) {
+            outcome = app.handle_key(key(KeyCode::Enter));
+        }
+        match outcome {
+            Outcome::External { args, .. } => assert_eq!(&args[..2], ["new", "chip8"]),
+            _ => panic!("creating the first project should hand off to kiln new"),
+        }
+
+        fs::write(dir.join(MANIFEST_NAME), "[workspace\n").unwrap();
+        let app = App::new(&dir);
+        let text = screen(&app, 110, 30);
+        assert!(text.contains("could not be loaded") && !text.contains("no kiln.toml here"), "{text}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
