@@ -213,7 +213,7 @@ fn hints(app: &App) -> &'static str {
         Mode::Normal => match (app.tab, app.focus) {
             (Tab::Dependencies, Focus::List) => "a add  d remove  v tests only  enter edit  [ ] project  b r t build run test  ? help  q quit",
             (Tab::Profiles | Tab::Features | Tab::Toolchains, Focus::List) => "a add  d remove  enter edit  tab next tab  b r t build run test  ? help  q quit",
-            (Tab::Workspace, Focus::List) => "a new project  enter settings  b r t build run test  ? help  q quit",
+            (Tab::Workspace, Focus::List) => "a new project  enter open project  right settings  b r t build run test  ? help  q quit",
             (_, Focus::List) => "up/down choose  enter edit  tab next tab  b r t build run test  ? help  q quit",
             (_, Focus::Form) => "enter change  x clear  esc back  tab next tab  b r t build run test  ? help  q quit",
         },
@@ -294,7 +294,7 @@ fn draw_mode(frame: &mut Frame, app: &App) {
             frame.render_widget(Paragraph::new(text).block(panel("Confirm", true)), rect);
         }
         Mode::Help => {
-            let rect = centered(area, 78, 22);
+            let rect = centered(area, 78, 23);
             frame.render_widget(Clear, rect);
             let key = |keys: &str, what: &str| Line::from(vec![Span::styled(format!("  {keys:<14}"), Style::new().fg(ACCENT).bold()), Span::raw(what.to_owned())]);
             let text = vec![
@@ -307,6 +307,7 @@ fn draw_mode(frame: &mut Frame, app: &App) {
                 key("d", "remove the selected item"),
                 key("v", "move a dependency between normal and tests only"),
                 key("[ and ]", "switch which project of a workspace you are editing"),
+                key("enter", "on the Workspace tab, open the selected project"),
                 key("b, r, t", "build, run or test with the Overview tab's profile"),
                 key("f, u", "format the code, update built-in libraries"),
                 key("q", "quit"),

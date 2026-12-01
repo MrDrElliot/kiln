@@ -1330,6 +1330,17 @@ impl App {
         self.switch_tab(tabs[next]);
     }
 
+    fn open_member(&mut self, index: usize) {
+        if self.project.as_ref().is_none_or(|project| index >= project.members.len()) {
+            return;
+        }
+        self.member = index;
+        self.switch_tab(Tab::Project);
+        let name = self.member_name();
+        self.ok(format!("Editing {name}, [ and ] switch to another project"));
+        self.clamp();
+    }
+
     fn cycle_member(&mut self, forward: bool) {
         let Some(project) = &self.project else { return };
         let count = project.members.len();
@@ -1464,6 +1475,7 @@ impl App {
                     self.focus = Focus::Form;
                 }
             }
+            KeyCode::Enter | KeyCode::Char(' ') if self.tab == Tab::Workspace && self.focus == Focus::List => self.open_member(self.list_index),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if self.focus == Focus::List && self.tab.has_list() {
                     if !self.form_rows().is_empty() {
@@ -1750,6 +1762,14 @@ description = \"verbose logs\"
         assert!(text.contains("emulator = { workspace = true }"), "{text}");
         press(&mut app, &[KeyCode::Char('a')]);
         assert!(!screen(&app, 110, 30).contains("project in this workspace"), "a library already linked is not offered again");
+        press(&mut app, &[KeyCode::Esc]);
+
+        app.switch_tab(Tab::Workspace);
+        press(&mut app, &[KeyCode::Right]);
+        assert_eq!((app.tab, app.focus), (Tab::Workspace, Focus::Form));
+        press(&mut app, &[KeyCode::Left, KeyCode::Down, KeyCode::Enter]);
+        assert_eq!((app.tab, app.member), (Tab::Project, 1));
+        assert!(screen(&app, 110, 30).contains("editing app"));
         fs::remove_dir_all(&dir).unwrap();
     }
 
