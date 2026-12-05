@@ -141,7 +141,7 @@ Only `[package] name` is required.
 ```
 mygame/
   kiln.toml
-  src/            every .c/.cpp/.cc/.cxx file in here is compiled
+  src/            every .c/.cpp/.cc/.cxx file in here is compiled, and .S/.s and .asm (NASM) assembly too
   include/        headers, public for libraries
   tests/          each file is its own test program, subfolders hold shared helpers
   target/         build output, ignored by git
@@ -299,11 +299,12 @@ Everything under `[build]`, all optional:
 
 | Setting | What it does |
 |---|---|
-| `sources` | Globs, folders or exact files to compile, relative to the project (default `["src/**"]`). |
+| `sources` | Globs, folders or exact files to compile, relative to the project (default `["src/**"]`). `.S` and `.s` assembly files are compiled with the project's compiler and flags. |
 | `exclude` | Globs or folders to leave out. |
 | `include`, `private-include` | Header folders for users of the project (default `["include"]`) and for the project alone (default `["src"]`). |
 | `defines`, `public-defines` | Defines for the project alone, or for its users too. |
-| `flags`, `link-flags` | Extra compiler and linker options. |
+| `nasm-flags` | Options for NASM, which assembles `.asm` files. NASM gets only these, never `flags`. The output format defaults to the host's (`elf64`, `win64` or `macho64`), and `["-f", "win64"]` picks another, such as for a UEFI program built on Linux. |
+| `flags`, `link-flags` | Extra compiler and linker options. `{root}` is the project's folder, such as `-Wl,-T,{root}/linker.ld`. |
 | `libs`, `lib-dirs` | Libraries to link and the folders to find them in, for prebuilt SDKs. |
 | `runtime-files`, `optional-runtime-files` | Files such as SDK DLLs to copy next to the programs. Optional ones are skipped when missing. |
 | `delay-load` | DLLs to delay-load with MSVC. |
@@ -354,6 +355,16 @@ args = ["-E", "copy", "{output}", "{root}/dist/{name}{suffix}.exe"]
 ```
 
 A project's `[[post-build]]` steps run after it is built, with `{output}` set to the exact file the build produced. The same table in a workspace's `kiln.toml` runs after the whole build and can name any project's file as `{artifact:<project>}`. `{output_dir}`, `{root}`, `{name}`, `{profile}` and `{suffix}` work in both. `tool = "<program>"` runs a program from the workspace, which kiln builds first. A step runs again only when the files it uses or its arguments change, and it is skipped by `kiln test`.
+
+### Runners
+
+```toml
+[workspace]
+members = ["boot", "kernel"]
+runner = ["qemu-system-x86_64", "-drive", "format=raw,file=fat:rw:{output_dir}/esp"]
+```
+
+With a `runner`, `kiln run` builds every member of the workspace, runs the post-build steps, then starts the runner from the workspace folder instead of a program. This is the way to run what the host cannot run itself, such as an OS image in an emulator. The first entry is a program on PATH or a file relative to the workspace, the rest are its arguments, with the same `{output_dir}`, `{root}`, `{profile}`, `{suffix}` and `{artifact:<project>}` as workspace post-build steps. `kiln run -- -s -S` adds arguments after them, and `kiln run -p <name>` still runs that program directly.
 
 ### Layering rules
 

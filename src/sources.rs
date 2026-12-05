@@ -4,6 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const SOURCE_EXTENSIONS: &[&str] = &["c", "cc", "cpp", "cxx"];
+pub const ASSEMBLY_EXTENSIONS: &[&str] = &["s"];
+pub const NASM_EXTENSIONS: &[&str] = &["asm"];
 pub const HEADER_EXTENSIONS: &[&str] = &["h", "hh", "hpp", "hxx", "inl", "ipp"];
 const DEFAULT_SOURCES: &str = "src/**";
 const SKIPPED_FOLDERS: &[&str] = &["target", "node_modules"];
@@ -15,7 +17,15 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 }
 
 pub fn is_source(path: &Path) -> bool {
-    has_extension(path, SOURCE_EXTENSIONS)
+    has_extension(path, SOURCE_EXTENSIONS) || is_assembly(path) || is_nasm(path)
+}
+
+pub fn is_nasm(path: &Path) -> bool {
+    has_extension(path, NASM_EXTENSIONS)
+}
+
+pub fn is_assembly(path: &Path) -> bool {
+    has_extension(path, ASSEMBLY_EXTENSIONS)
 }
 
 fn is_glob(pattern: &str) -> bool {
@@ -159,6 +169,18 @@ mod tests {
         assert!(glob_match("src/win32_*.c", "src/win32_init.c"));
         assert!(!glob_match("src/win32_*.c", "src/x11_init.c"));
         assert!(glob_match("Source/*.cpp", "source/Main.CPP"));
+    }
+
+    #[test]
+    fn assembly_files_are_sources() {
+        assert!(is_source(Path::new("src/arch/isr.S")));
+        assert!(is_source(Path::new("src/start.s")));
+        assert!(is_assembly(Path::new("src/arch/isr.S")));
+        assert!(!is_assembly(Path::new("src/main.cpp")));
+        assert!(is_source(Path::new("src/arch/isr.asm")));
+        assert!(is_nasm(Path::new("src/arch/isr.asm")));
+        assert!(!is_nasm(Path::new("src/arch/isr.S")));
+        assert!(!is_source(Path::new("src/notes.txt")));
     }
 
     #[test]

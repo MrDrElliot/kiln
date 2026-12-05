@@ -169,7 +169,9 @@ fn slashes(path: &Path) -> String {
 }
 
 pub fn detect(path: &Path) -> Result<(ToolchainEntry, String)> {
-    let cxx = crate::resolve::canonical(&find_cxx(path)?)?;
+    let found = find_cxx(path)?;
+    let folder = found.parent().context("the compiler path has no folder")?;
+    let cxx = crate::resolve::canonical(folder)?.join(found.file_name().context("the compiler path has no file name")?);
     let cc = c_compiler_beside(&cxx)?;
     let cxx_text = slashes(&cxx);
     let version = version_line(&cxx_text).with_context(|| format!("{} did not answer --version", cxx.display()))?;

@@ -74,9 +74,23 @@ pub struct BuildOutput {
     pub output_dir: PathBuf,
     pub base_output_dir: PathBuf,
     pub suffix: String,
+    pub binary_dir: PathBuf,
+    pub profile: String,
 }
 
 impl BuildOutput {
+    pub fn expand(&self, argument: &str, root: &Path) -> Result<String> {
+        let artifacts = postbuild::read_artifacts(&self.binary_dir);
+        let context = PostContext {
+            binary_dir: &self.binary_dir,
+            output_dir: &self.output_dir,
+            profile: &self.profile,
+            suffix: &self.suffix,
+            artifacts: &artifacts,
+        };
+        postbuild::expand_workspace(argument, root, &context)
+    }
+
     pub fn executable(&self, member: &Member) -> PathBuf {
         let dir = if member.inherited { &self.base_output_dir } else { &self.output_dir };
         dir.join(format!("{}{}{}", member.name(), self.suffix, std::env::consts::EXE_SUFFIX))
@@ -532,7 +546,14 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
         Goal::Program => session.described.clone(),
         Goal::Tests => format!("{} tests", session.described),
     };
-    session.compile(&targets, &what)?;
+    let compiled = session.compile(&targets, &what);
+    if let Ok(contents) = fs::read_to_string(binary_dir.join("compile_commands.json")) {
+        write_if_changed(&project.root.join("compile_commands.json"), &contents)?;
+        if project.build_root() != project.root {
+            write_if_changed(&project.build_root().join("compile_commands.json"), &contents)?;
+        }
+    }
+    compiled?;
 
     copy_into(&[&output_dir, &own_output], |dir| {
         copy_runtime_files(&unit_refs, dir)?;
@@ -556,12 +577,6 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
                     copy_if_changed(&file, &own_output.join(name))?;
                 }
             }
-        }
-    }
-    if let Ok(contents) = fs::read_to_string(binary_dir.join("compile_commands.json")) {
-        write_if_changed(&project.root.join("compile_commands.json"), &contents)?;
-        if project.build_root() != project.root {
-            write_if_changed(&project.build_root().join("compile_commands.json"), &contents)?;
         }
     }
 
@@ -598,5 +613,5 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
     };
     let location = if own_output == binary_dir { shown_dir } else { shown(&own_output) };
     ui::status("Finished", &format!("{location} in {:.1}s{feature_note}", started.elapsed().as_secs_f32()));
-    Ok(BuildOutput { output_dir: own_output, base_output_dir: output_dir, suffix: output_suffix })
+    Ok(BuildOutput { output_dir: own_output, base_output_dir: output_dir, suffix: output_suffix, binary_dir, profile: profile.name.clone() })
 }

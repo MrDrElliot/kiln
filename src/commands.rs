@@ -4,6 +4,7 @@ use crate::config;
 use crate::fetch;
 use crate::configure;
 use crate::manifest::{self, DependencySpec, Kind, DEPENDENCIES, DEV_DEPENDENCIES};
+use crate::postbuild;
 use crate::profile;
 use crate::project::Project;
 use crate::registry::{self, RegistryEntry, REGISTRY};
@@ -238,6 +239,9 @@ pub fn test(cwd: &Path, options: &BuildOptions, filter: Option<&str>, args: &[St
 
 pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCode> {
     let project = Project::locate(cwd)?;
+    if !project.runner.is_empty() && options.package.is_none() {
+        return run_with_runner(&project, options, args);
+    }
     let index = project.runnable(options.package.as_deref())?;
     let member = &project.members[index];
     let output = builder::build(&project, &[index], options, Goal::Program)?;
@@ -254,6 +258,29 @@ pub fn run(cwd: &Path, options: &BuildOptions, args: &[String]) -> Result<ExitCo
         Some(code) => {
             let shown_code = if code < 0 { format!("{:#010x}", code as u32) } else { code.to_string() };
             ui::warn(&format!("`{}` exited with code {shown_code}", member.name()));
+            ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        None => ExitCode::FAILURE,
+    })
+}
+
+fn run_with_runner(project: &Project, options: &BuildOptions, args: &[String]) -> Result<ExitCode> {
+    let everything: Vec<usize> = project.own_members().map(|(index, _)| index).collect();
+    let output = builder::build(project, &everything, options, Goal::Program)?;
+    let expanded: Vec<String> = project.runner.iter().map(|argument| output.expand(argument, &project.root)).collect::<Result<_>>()?;
+    let (command, runner_args) = expanded.split_first().expect("runner is not empty");
+    let program = postbuild::command_path(&project.root, command);
+    ui::status("Running", &expanded.join(" "));
+    let status = Command::new(&program)
+        .args(runner_args)
+        .args(args)
+        .current_dir(&project.root)
+        .status()
+        .with_context(|| format!("could not start the runner {}", program.display()))?;
+    Ok(match status.code() {
+        Some(0) => ExitCode::SUCCESS,
+        Some(code) => {
+            ui::warn(&format!("the runner `{command}` exited with code {code}"));
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         None => ExitCode::FAILURE,

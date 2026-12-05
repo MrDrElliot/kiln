@@ -1,4 +1,4 @@
-use crate::manifest::{Kind, Lang, Manifest, Package};
+use crate::manifest::{current_platform, Kind, Lang, Manifest, Package};
 use crate::profile::Profile;
 use crate::project::Project;
 use crate::resolve::{Graph, Link};
@@ -17,7 +17,7 @@ if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   include(CheckCXXCompilerFlag)
   check_cxx_compiler_flag("-Wa,-muse-unaligned-vector-move" KILN_HAS_UNALIGNED_VECTOR_MOVE)
   if(KILN_HAS_UNALIGNED_VECTOR_MOVE)
-    add_compile_options("-Wa,-muse-unaligned-vector-move")
+    add_compile_options("$<$<NOT:$<COMPILE_LANGUAGE:ASM_NASM>>:-Wa,-muse-unaligned-vector-move>")
   endif()
 endif()
 "#;
@@ -88,6 +88,11 @@ fn join_quoted(items: &[String]) -> String {
     items.iter().map(|item| quote(item)).collect::<Vec<_>>().join(" ")
 }
 
+fn with_root(items: &[String], root: &Path) -> Vec<String> {
+    let root = root.to_string_lossy().replace('\\', "/");
+    items.iter().map(|item| item.replace("{root}", &root)).collect()
+}
+
 fn join_paths(root: &Path, items: &[String]) -> String {
     items.iter().map(|item| quote_path(&root.join(item))).collect::<Vec<_>>().join(" ")
 }
@@ -145,6 +150,17 @@ impl Plan<'_> {
         !self.profile.monolithic && self.units().iter().any(|unit| unit.manifest.package.kind == Kind::Shared)
     }
 
+    fn uses_assembly(&self) -> bool {
+        self.units().iter().any(|unit| {
+            sources::select(unit.root, &unit.manifest.build).is_ok_and(|found| found.iter().any(|path| sources::is_assembly(path)))
+                || unit.generated.is_some_and(|generated| generated.sources.iter().any(|path| sources::is_assembly(path)))
+        })
+    }
+
+    fn uses_nasm(&self) -> bool {
+        self.units().iter().any(|unit| unit_sources(unit).is_ok_and(|found| found.iter().any(|path| sources::is_nasm(path))))
+    }
+
     fn unity_for(&self, manifest: &Manifest) -> Option<u32> {
         let enabled = self.profile.unity.unwrap_or(manifest.build.unity.unwrap_or(false));
         enabled.then(|| manifest.build.unity_batch.unwrap_or(DEFAULT_UNITY_BATCH))
@@ -160,6 +176,13 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
     out.push_str("cmake_minimum_required(VERSION 3.25)\n");
     out.push_str("set(CMAKE_POLICY_VERSION_MINIMUM 3.5)\n");
     let _ = writeln!(out, "project({project_name} LANGUAGES C CXX)");
+    if plan.uses_assembly() {
+        out.push_str("enable_language(ASM)\n");
+    }
+    if plan.uses_nasm() {
+        out.push_str("set(CMAKE_ASM_NASM_COMPILE_OBJECT \"<CMAKE_ASM_NASM_COMPILER> <DEFINES> <INCLUDES> <FLAGS> -o <OBJECT> <SOURCE>\")\n");
+        out.push_str("enable_language(ASM_NASM)\n");
+    }
     let _ = writeln!(out, "set(CMAKE_RUNTIME_OUTPUT_DIRECTORY {})", quote_path(plan.output_dir));
     let _ = writeln!(out, "set(CMAKE_LIBRARY_OUTPUT_DIRECTORY {})", quote_path(plan.output_dir));
     out.push_str("set(CMAKE_EXPORT_COMPILE_COMMANDS ON)\n");
@@ -196,7 +219,8 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
         let _ = writeln!(out, "add_compile_definitions({})", join_quoted(&global_defines));
     }
     if !plan.profile.flags.is_empty() {
-        let _ = writeln!(out, "add_compile_options({})", join_quoted(&plan.profile.flags));
+        let guarded: Vec<String> = plan.profile.flags.iter().map(|flag| not_nasm(flag)).collect();
+        let _ = writeln!(out, "add_compile_options({})", join_quoted(&guarded));
     }
     if plan.profile.lto {
         out.push_str("set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)\n");
@@ -236,6 +260,40 @@ pub fn generate(plan: &Plan<'_>) -> Result<String> {
     }
     let _ = writeln!(out, "\nfile(GENERATE OUTPUT \"${{CMAKE_BINARY_DIR}}/{}\" CONTENT \"{listed}\")", crate::postbuild::ARTIFACTS_FILE);
     Ok(out)
+}
+
+fn not_nasm(flag: &str) -> String {
+    format!("$<$<NOT:$<COMPILE_LANGUAGE:ASM_NASM>>:{flag}>")
+}
+
+fn default_nasm_format() -> &'static str {
+    match current_platform() {
+        "windows" => "win64",
+        "macos" => "macho64",
+        _ => "elf64",
+    }
+}
+
+fn split_nasm(sources: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    sources.into_iter().partition(|path| !sources::is_nasm(path))
+}
+
+fn emit_nasm_objects(out: &mut String, unit: &Unit<'_>, nasm: &[PathBuf], attach_to: &str, scope: &str) {
+    if nasm.is_empty() {
+        return;
+    }
+    let build = &unit.manifest.build;
+    let target = format!("kiln_{}_nasm", identifier(&unit.manifest.package.name));
+    let listed: Vec<String> = nasm.iter().map(|source| quote_path(source)).collect();
+    let _ = writeln!(out, "add_library({target} OBJECT {})", listed.join(" "));
+    let includes = format!("{} {}", join_paths(unit.root, &build.include_dirs()), join_paths(unit.root, &build.private_include_dirs()));
+    let _ = writeln!(out, "target_include_directories({target} PRIVATE {includes})");
+    let mut flags = with_root(&build.nasm_flags, unit.root);
+    if !flags.iter().any(|flag| flag.starts_with("-f")) {
+        flags.splice(0..0, ["-f".to_owned(), default_nasm_format().to_owned()]);
+    }
+    let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&flags));
+    let _ = writeln!(out, "target_sources({attach_to} {scope} $<TARGET_OBJECTS:{target}>)");
 }
 
 fn unit_sources(unit: &Unit<'_>) -> Result<Vec<PathBuf>> {
@@ -301,7 +359,7 @@ fn emit_warning_flags(out: &mut String, target: &str, as_errors: &[String], disa
 fn emit_compiler_link_flags(out: &mut String, target: &str, unit: &Unit<'_>) {
     for (compiler, settings) in unit.manifest.build.compilers() {
         if let Some(settings) = settings {
-            emit_conditional(out, "target_link_options", target, "PRIVATE", compiler_condition(compiler), &settings.link_flags);
+            emit_conditional(out, "target_link_options", target, "PRIVATE", compiler_condition(compiler), &with_root(&settings.link_flags, unit.root));
         }
     }
 }
@@ -369,14 +427,14 @@ fn emit_compile_settings(out: &mut String, plan: &Plan<'_>, target: &str, unit: 
         let _ = writeln!(out, "target_compile_definitions({target} PRIVATE {})", join_quoted(&build.defines));
     }
     if !build.flags.is_empty() {
-        let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&build.flags));
+        let _ = writeln!(out, "target_compile_options({target} PRIVATE {})", join_quoted(&with_root(&build.flags, unit.root)));
     }
     emit_warning_flags(out, target, &build.warnings_as_errors, &build.disabled_warnings, None);
     for (compiler, settings) in build.compilers() {
         if let Some(settings) = settings {
             let condition = compiler_condition(compiler);
             emit_conditional(out, "target_compile_definitions", target, "PRIVATE", condition, &settings.defines);
-            emit_conditional(out, "target_compile_options", target, "PRIVATE", condition, &settings.flags);
+            emit_conditional(out, "target_compile_options", target, "PRIVATE", condition, &with_root(&settings.flags, unit.root));
             emit_warning_flags(out, target, &settings.warnings_as_errors, &settings.disabled_warnings, Some(compiler));
         }
     }
@@ -478,11 +536,12 @@ fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<(S
     let manifest = unit.manifest;
     let build = &manifest.build;
     let name = &manifest.package.name;
-    let sources = unit_sources(unit)?;
-    check_file_keys(unit, &sources)?;
+    let all_sources = unit_sources(unit)?;
+    check_file_keys(unit, &all_sources)?;
+    let (sources, nasm) = split_nasm(all_sources);
     let public_includes = format!("{}{}", join_paths(unit.root, &build.include_dirs()), generated_includes(unit));
     out.push('\n');
-    if sources.is_empty() {
+    if sources.is_empty() && nasm.is_empty() {
         let _ = writeln!(out, "add_library({name} INTERFACE)");
         let _ = writeln!(out, "target_include_directories({name} INTERFACE {public_includes})");
         emit_usage(out, name, "INTERFACE", unit);
@@ -502,12 +561,13 @@ fn emit_library(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>) -> Result<(S
     emit_links(out, name, unit.links, "PUBLIC");
     emit_export_macro(out, plan, name, unit, true);
     emit_compile_settings(out, plan, name, unit, &sources)?;
+    emit_nasm_objects(out, unit, &nasm, name, "PRIVATE");
     if binary == "SHARED" {
         emit_output_name(out, plan, name);
         emit_unit_output(out, plan, name, unit.root);
         let _ = writeln!(out, "if(WIN32)\n  set_target_properties({name} PROPERTIES PREFIX \"\")\nendif()");
         if !build.link_flags.is_empty() {
-            let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
+            let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&with_root(&build.link_flags, unit.root)));
         }
         emit_compiler_link_flags(out, name, unit);
     }
@@ -556,11 +616,12 @@ fn emit_program(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>, shared: bool
     let ident = identifier(name);
     let usage = format!("kiln_{ident}_usage");
     let core = format!("kiln_{ident}_core");
-    let sources = unit_sources(unit)?;
-    check_file_keys(unit, &sources)?;
-    if sources.is_empty() {
+    let all_sources = unit_sources(unit)?;
+    check_file_keys(unit, &all_sources)?;
+    if all_sources.is_empty() {
         bail!("`{name}` is a program but has no source files, add some under src/ or set `sources` in [build]");
     }
+    let (sources, nasm) = split_nasm(all_sources);
     let mains: Vec<&PathBuf> = sources
         .iter()
         .filter(|source| source.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("main")))
@@ -587,6 +648,7 @@ fn emit_program(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>, shared: bool
             let _ = writeln!(out, "add_library({core} OBJECT {})", listed.join(" "));
             let _ = writeln!(out, "target_link_libraries({core} PUBLIC {usage})");
             emit_compile_settings(out, plan, &core, unit, &sources)?;
+            emit_nasm_objects(out, unit, &nasm, &core, "INTERFACE");
             let _ = writeln!(out, "add_executable({name} {})", quote_path(main));
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {core})");
         }
@@ -594,13 +656,14 @@ fn emit_program(out: &mut String, plan: &Plan<'_>, unit: &Unit<'_>, shared: bool
             let listed: Vec<String> = sources.iter().map(|source| quote_path(source)).collect();
             let _ = writeln!(out, "add_executable({name} {})", listed.join(" "));
             let _ = writeln!(out, "target_link_libraries({name} PRIVATE {usage})");
+            emit_nasm_objects(out, unit, &nasm, name, "PRIVATE");
         }
     }
     emit_compile_settings(out, plan, name, unit, &sources)?;
     emit_output_name(out, plan, name);
     emit_unit_output(out, plan, name, unit.root);
     if !build.link_flags.is_empty() {
-        let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&build.link_flags));
+        let _ = writeln!(out, "target_link_options({name} PRIVATE {})", join_quoted(&with_root(&build.link_flags, unit.root)));
     }
     emit_compiler_link_flags(out, name, unit);
     emit_static_link(out, name, manifest.package.lang, shared);

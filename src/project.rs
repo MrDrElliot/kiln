@@ -32,6 +32,7 @@ pub struct Project {
     pub post_build: Vec<PostBuildStep>,
     pub base_root: Option<PathBuf>,
     pub base_output_dir: Option<String>,
+    pub runner: Vec<String>,
     default_run: Option<String>,
 }
 
@@ -88,6 +89,7 @@ impl Project {
             post_build: Vec::new(),
             base_root: None,
             base_output_dir: None,
+            runner: Vec::new(),
             default_run: None,
         }
     }
@@ -144,6 +146,7 @@ impl Project {
             post_build: workspace.post_build,
             base_root,
             base_output_dir,
+            runner: workspace.workspace.runner,
             default_run: workspace.workspace.default_run,
         })
     }

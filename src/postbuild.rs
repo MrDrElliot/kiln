@@ -49,14 +49,31 @@ fn forward(path: &Path) -> String {
 }
 
 fn expand(argument: &str, job: &PostJob<'_>, context: &PostContext<'_>) -> Result<String> {
+    expand_for(argument, job.owner, job.root, context)
+}
+
+pub fn expand_workspace(argument: &str, root: &Path, context: &PostContext<'_>) -> Result<String> {
+    expand_for(argument, None, root, context)
+}
+
+pub fn command_path(root: &Path, command: &str) -> PathBuf {
+    let local = root.join(command);
+    if local.is_file() {
+        local
+    } else {
+        PathBuf::from(command)
+    }
+}
+
+fn expand_for(argument: &str, owner: Option<&str>, root: &Path, context: &PostContext<'_>) -> Result<String> {
     let mut text = argument
         .replace("{output_dir}", &forward(context.output_dir))
-        .replace("{root}", &forward(job.root))
-        .replace("{name}", job.owner_label())
+        .replace("{root}", &forward(root))
+        .replace("{name}", owner.unwrap_or("workspace"))
         .replace("{profile}", context.profile)
         .replace("{suffix}", context.suffix);
     if text.contains("{output}") {
-        let Some(owner) = job.owner else {
+        let Some(owner) = owner else {
             bail!("{{output}} only works in a project's [[post-build]], use {{artifact:<project>}} in the workspace's");
         };
         let artifact = context.artifacts.get(owner).with_context(|| format!("`{owner}` produces no file for {{output}}"))?;

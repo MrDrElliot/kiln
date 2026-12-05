@@ -128,6 +128,8 @@ pub struct BuildSettings {
     #[serde(default)]
     pub link_flags: Vec<String>,
     #[serde(default)]
+    pub nasm_flags: Vec<String>,
+    #[serde(default)]
     pub libs: Vec<String>,
     #[serde(default)]
     pub lib_dirs: Vec<String>,
@@ -212,6 +214,7 @@ impl BuildSettings {
         self.public_defines.extend(overlay.public_defines);
         self.flags.extend(overlay.flags);
         self.link_flags.extend(overlay.link_flags);
+        self.nasm_flags.extend(overlay.nasm_flags);
         self.libs.extend(overlay.libs);
         self.lib_dirs.extend(overlay.lib_dirs);
         self.exclude.extend(overlay.exclude);
@@ -557,6 +560,8 @@ pub struct Workspace {
     pub members: Vec<String>,
     pub extends: Option<String>,
     pub default_run: Option<String>,
+    #[serde(default)]
+    pub runner: Vec<String>,
     #[serde(default)]
     pub forbid: Vec<ForbidRule>,
 }
