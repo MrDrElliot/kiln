@@ -8,6 +8,14 @@ use std::process::Command;
 
 pub const BUILT_IN_NAMES: &[&str] = &["gcc", "clang", "msvc", "default"];
 
+// A clang that targets MSVC by default skips CMake's GNU depfile setup, and the Generic platform never adds it back.
+const FREESTANDING_DEFINITIONS: &[&str] = &[
+    "-DCMAKE_SYSTEM_NAME=Generic",
+    "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+    "-DCMAKE_DEPFILE_FLAGS_C=-MD -MT <DEP_TARGET> -MF <DEP_FILE>",
+    "-DCMAKE_DEPFILE_FLAGS_CXX=-MD -MT <DEP_TARGET> -MF <DEP_FILE>",
+];
+
 const REFLECTION_PROBE: &str = "constexpr auto kiln_probe = ^^int;\nint main() { return 0; }\n";
 
 pub struct Toolchain {
@@ -131,7 +139,7 @@ impl Toolchain {
             "{} cc={cc} cxx={cxx} linker={} freestanding={} env CC={} CXX={}",
             self.name,
             self.linker_type.unwrap_or("default"),
-            self.freestanding,
+            if self.freestanding { FREESTANDING_DEFINITIONS.join(" ") } else { "no".to_owned() },
             std::env::var("CC").unwrap_or_default(),
             std::env::var("CXX").unwrap_or_default()
         )
@@ -146,7 +154,7 @@ impl Toolchain {
             command.arg(format!("-DCMAKE_LINKER_TYPE={linker_type}"));
         }
         if self.freestanding {
-            command.args(["-DCMAKE_SYSTEM_NAME=Generic", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]);
+            command.args(FREESTANDING_DEFINITIONS);
         }
         if let Some(dir) = &self.runtime_path {
             command.arg(format!("-DCMAKE_BUILD_RPATH={}", dir.to_string_lossy().replace('\\', "/")));
