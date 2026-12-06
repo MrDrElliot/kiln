@@ -33,6 +33,7 @@ pub struct Project {
     pub base_root: Option<PathBuf>,
     pub base_output_dir: Option<String>,
     pub runner: Vec<String>,
+    pub freestanding: bool,
     default_run: Option<String>,
 }
 
@@ -73,6 +74,7 @@ impl Project {
 
     fn single(root: PathBuf, manifest: Manifest) -> Self {
         let compiler = manifest.build.compiler.clone();
+        let freestanding = manifest.build.freestanding.unwrap_or(false);
         let profiles = manifest.profile.clone();
         let features = manifest.features.clone();
         let output_dir = manifest.output.dir.clone();
@@ -90,6 +92,7 @@ impl Project {
             base_root: None,
             base_output_dir: None,
             runner: Vec::new(),
+            freestanding,
             default_run: None,
         }
     }
@@ -101,6 +104,7 @@ impl Project {
         let mut features = BTreeMap::new();
         let mut forbid = Vec::new();
         let mut compiler = None;
+        let mut freestanding = None;
         let mut base_root = None;
         let mut base_output_dir = None;
         if let Some(extends) = &workspace.workspace.extends {
@@ -117,6 +121,7 @@ impl Project {
             features = base.features;
             forbid = base.forbid;
             compiler = base.compiler;
+            freestanding = Some(base.freestanding);
             base_output_dir = base.output_dir;
             base_root = Some(base.root);
         }
@@ -132,6 +137,7 @@ impl Project {
         }
         profiles.extend(workspace.profile);
         features.extend(workspace.features);
+        let runner = workspace.workspace.runner();
         forbid.extend(workspace.workspace.forbid);
         Ok(Project {
             root,
@@ -146,7 +152,8 @@ impl Project {
             post_build: workspace.post_build,
             base_root,
             base_output_dir,
-            runner: workspace.workspace.runner,
+            runner,
+            freestanding: workspace.build.freestanding.or(freestanding).unwrap_or(false),
             default_run: workspace.workspace.default_run,
         })
     }

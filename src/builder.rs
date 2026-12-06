@@ -76,6 +76,7 @@ pub struct BuildOutput {
     pub suffix: String,
     pub binary_dir: PathBuf,
     pub profile: String,
+    pub executable_suffix: &'static str,
 }
 
 impl BuildOutput {
@@ -93,11 +94,11 @@ impl BuildOutput {
 
     pub fn executable(&self, member: &Member) -> PathBuf {
         let dir = if member.inherited { &self.base_output_dir } else { &self.output_dir };
-        dir.join(format!("{}{}{}", member.name(), self.suffix, std::env::consts::EXE_SUFFIX))
+        dir.join(format!("{}{}{}", member.name(), self.suffix, self.executable_suffix))
     }
 
     pub fn test_executable(&self, member: &Member, test: &Path) -> PathBuf {
-        self.output_dir.join(format!("{}{}", cmake_gen::test_output_name(member.name(), test), std::env::consts::EXE_SUFFIX))
+        self.output_dir.join(format!("{}{}", cmake_gen::test_output_name(member.name(), test), self.executable_suffix))
     }
 }
 
@@ -218,6 +219,9 @@ fn warn_ignored_member_settings(project: &Project) {
         let own = member.manifest.build.compiler.as_deref();
         if own.is_some() && own != project.compiler.as_deref() {
             ui::warn(&format!("the compiler set in `{}` is ignored, a workspace builds with the compiler in its own kiln.toml", member.name()));
+        }
+        if member.manifest.build.freestanding.is_some_and(|own| own != project.freestanding) {
+            ui::warn(&format!("`freestanding` in `{}` is ignored, a workspace sets it in its own kiln.toml under [build]", member.name()));
         }
         if !member.manifest.profile.is_empty() || !member.manifest.features.is_empty() {
             ui::warn(&format!(
@@ -410,7 +414,7 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
     };
     let shown = |dir: &Path| dir.strip_prefix(&project.root).unwrap_or(dir).to_string_lossy().replace('\\', "/");
     let shown_dir = shown(&binary_dir);
-    let toolchain = Toolchain::select(options.compiler.as_deref(), project.compiler.as_deref())?;
+    let toolchain = Toolchain::select_for(options.compiler.as_deref(), project.compiler.as_deref(), project.freestanding)?;
     let stamp_path = binary_dir.join("kiln-toolchain.txt");
     if binary_dir.join("build.ninja").is_file() && fs::read_to_string(&stamp_path).ok().as_deref() != Some(toolchain.stamp().as_str()) {
         ui::status("Cleaning", &format!("{shown_dir} because the compiler changed"));
@@ -516,7 +520,7 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
         let mut found: Vec<PostJob<'_>> = unit_refs
             .iter()
             .flat_map(|unit| {
-                unit.manifest.post_build.iter().enumerate().map(|(index, step)| PostJob {
+                unit.manifest.post_build.iter().enumerate().filter(|(_, step)| step.is_active()).map(|(index, step)| PostJob {
                     owner: Some(unit.manifest.package.name.as_str()),
                     root: unit.root,
                     index,
@@ -524,7 +528,9 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
                 })
             })
             .collect();
-        found.extend(project.post_build.iter().enumerate().map(|(index, step)| PostJob { owner: None, root: &project.root, index, step }));
+        found.extend(
+            project.post_build.iter().enumerate().filter(|(_, step)| step.is_active()).map(|(index, step)| PostJob { owner: None, root: &project.root, index, step }),
+        );
         found
     } else {
         Vec::new()
@@ -613,5 +619,9 @@ pub fn build(project: &Project, selection: &[usize], options: &BuildOptions, goa
     };
     let location = if own_output == binary_dir { shown_dir } else { shown(&own_output) };
     ui::status("Finished", &format!("{location} in {:.1}s{feature_note}", started.elapsed().as_secs_f32()));
-    Ok(BuildOutput { output_dir: own_output, base_output_dir: output_dir, suffix: output_suffix, binary_dir, profile: profile.name.clone() })
+    Ok(BuildOutput { output_dir: own_output, base_output_dir: output_dir, suffix: output_suffix,
+        binary_dir,
+        profile: profile.name.clone(),
+        executable_suffix: if project.freestanding { "" } else { std::env::consts::EXE_SUFFIX },
+    })
 }

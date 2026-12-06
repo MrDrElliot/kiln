@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn expands_placeholders() {
-        let step = PostBuildStep { name: None, tool: None, command: Some("x".to_owned()), args: Vec::new() };
+        let step = PostBuildStep { name: None, tool: None, command: Some("x".to_owned()), args: Vec::new(), platform: None };
         let artifacts: BTreeMap<String, PathBuf> =
             [("app".to_owned(), PathBuf::from("C:/out/app.exe")), ("core".to_owned(), PathBuf::from("C:/out/core.dll"))].into();
         let context = PostContext {

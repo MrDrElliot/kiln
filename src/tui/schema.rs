@@ -66,6 +66,7 @@ pub const SINGLE_PROJECT_EXTRA_FIELDS: &[Field] = &[field_in(
 
 pub const BUILD_FIELDS: &[Field] = &[
     field("compiler", "Compiler", FieldKind::Choice(Source::Compilers), "gcc, clang, msvc, default or a registered toolchain."),
+    field("freestanding", "Freestanding", FieldKind::Bool, "Build for no operating system, such as a kernel. Uses only your own flags to link."),
     field("warnings", "Warnings", FieldKind::Bool, "-Wall -Wextra, or /W4 with MSVC. On unless turned off."),
     field("sources", "Sources", FieldKind::List, "Globs, folders or files to compile. Defaults to src/**."),
     field("exclude", "Exclude", FieldKind::List, "Globs or folders to leave out of the sources."),
@@ -142,6 +143,7 @@ pub const PATH_DEPENDENCY_FIELDS: &[Field] = &[
 pub const WORKSPACE_FIELDS: &[Field] = &[
     field_in(&["workspace"], "default-run", "Default program", FieldKind::Choice(Source::Programs), "What kiln run starts at the workspace root."),
     field_in(&["build"], "compiler", "Compiler", FieldKind::Choice(Source::Compilers), "The compiler for the whole workspace."),
+    field_in(&["build"], "freestanding", "Freestanding", FieldKind::Bool, "Build every member for no operating system, such as a kernel and its bootloader."),
     field_in(&["output"], "dir", "Output folder", FieldKind::Text, "Where programs and shared libraries go, such as bin/{profile}."),
 ];
 

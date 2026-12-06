@@ -16,6 +16,7 @@ pub struct Toolchain {
     pub needs_msvc_environment: bool,
     linker_type: Option<&'static str>,
     runtime_path: Option<PathBuf>,
+    freestanding: bool,
 }
 
 pub fn runs(program: &str) -> bool {
@@ -70,6 +71,7 @@ impl Toolchain {
             needs_msvc_environment: msvc_target && !msvc::in_developer_prompt(),
             linker_type: (msvc_target && !has_lld(cxx)).then_some("MSVC"),
             runtime_path,
+            freestanding: false,
         }
     }
 
@@ -80,10 +82,23 @@ impl Toolchain {
             needs_msvc_environment: false,
             linker_type: None,
             runtime_path: None,
+            freestanding: false,
         }
     }
 
-    pub fn select(requested: Option<&str>, configured: Option<&str>) -> Result<Self> {
+    pub fn select_for(requested: Option<&str>, configured: Option<&str>, freestanding: bool) -> Result<Self> {
+        let toolchain = Self::select(requested, configured)?;
+        if !freestanding {
+            return Ok(toolchain);
+        }
+        if toolchain.name == "msvc" {
+            bail!("freestanding builds need gcc or clang, msvc cannot leave out the host's libraries and linker settings");
+        }
+        // The project's own flags pick the target and linker, so nothing from the host's toolchain applies.
+        Ok(Toolchain { needs_msvc_environment: false, linker_type: None, runtime_path: None, freestanding: true, ..toolchain })
+    }
+
+    fn select(requested: Option<&str>, configured: Option<&str>) -> Result<Self> {
         match requested.or(configured) {
             Some("gcc") => Ok(Self::gnu_like("gcc", Family::Gcc, "gcc", "g++", false)),
             Some("clang") => Ok(Self::gnu_like("clang", Family::Clang, "clang", "clang++", false)),
@@ -94,6 +109,7 @@ impl Toolchain {
                 needs_msvc_environment: !msvc::in_developer_prompt(),
                 linker_type: None,
                 runtime_path: None,
+                freestanding: false,
             }),
             Some("default") => Ok(Self::cmake_default()),
             Some(name) => {
@@ -112,9 +128,10 @@ impl Toolchain {
     pub fn stamp(&self) -> String {
         let (cc, cxx) = self.compilers.clone().unwrap_or_default();
         format!(
-            "{} cc={cc} cxx={cxx} linker={} env CC={} CXX={}",
+            "{} cc={cc} cxx={cxx} linker={} freestanding={} env CC={} CXX={}",
             self.name,
             self.linker_type.unwrap_or("default"),
+            self.freestanding,
             std::env::var("CC").unwrap_or_default(),
             std::env::var("CXX").unwrap_or_default()
         )
@@ -127,6 +144,9 @@ impl Toolchain {
         }
         if let Some(linker_type) = self.linker_type {
             command.arg(format!("-DCMAKE_LINKER_TYPE={linker_type}"));
+        }
+        if self.freestanding {
+            command.args(["-DCMAKE_SYSTEM_NAME=Generic", "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]);
         }
         if let Some(dir) = &self.runtime_path {
             command.arg(format!("-DCMAKE_BUILD_RPATH={}", dir.to_string_lossy().replace('\\', "/")));

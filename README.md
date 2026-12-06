@@ -366,6 +366,22 @@ runner = ["qemu-system-x86_64", "-drive", "format=raw,file=fat:rw:{output_dir}/e
 
 With a `runner`, `kiln run` builds every member of the workspace, runs the post-build steps, then starts the runner from the workspace folder instead of a program. This is the way to run what the host cannot run itself, such as an OS image in an emulator. The first entry is a program on PATH or a file relative to the workspace, the rest are its arguments, with the same `{output_dir}`, `{root}`, `{profile}`, `{suffix}` and `{artifact:<project>}` as workspace post-build steps. `kiln run -- -s -S` adds arguments after them, and `kiln run -p <name>` still runs that program directly.
 
+```toml
+[workspace.windows]
+runner = ["qemu-system-x86_64", "-accel", "whpx", "-accel", "tcg", "-drive", "format=raw,file=fat:rw:{output_dir}/esp"]
+```
+
+`[workspace.windows]`, `[workspace.linux]` and `[workspace.macos]` replace the runner on that platform, for an emulator that needs other paths or accelerators there. A `[[post-build]]` step with `platform = "linux"` runs only on that platform, the same way.
+
+### Freestanding builds
+
+```toml
+[build]
+freestanding = true
+```
+
+A freestanding build is for code that runs with no operating system under it, such as a kernel or a UEFI bootloader. kiln configures CMake for a generic system, so it adds nothing of the host's own to compiling and linking: no Windows libraries, manifests or subsystem, no MSVC environment, and programs have no `.exe` suffix. The target, linker and startup code come from your `flags` and `link-flags`, such as `--target=x86_64-unknown-none-elf` and `-fuse-ld=lld`, so the same `kiln.toml` builds the same files on every host. It needs gcc or clang, and in a workspace it goes in the workspace's `kiln.toml` and covers every member.
+
 ### Layering rules
 
 ```toml

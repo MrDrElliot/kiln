@@ -118,6 +118,7 @@ pub struct FileSettings {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct BuildSettings {
     pub compiler: Option<String>,
+    pub freestanding: Option<bool>,
     pub warnings: Option<bool>,
     #[serde(default)]
     pub defines: Vec<String>,
@@ -198,6 +199,7 @@ impl BuildSettings {
             }
         }
         replace(&mut self.compiler, overlay.compiler);
+        replace(&mut self.freestanding, overlay.freestanding);
         replace(&mut self.warnings, overlay.warnings);
         replace(&mut self.include, overlay.include);
         replace(&mut self.private_include, overlay.private_include);
@@ -329,6 +331,13 @@ pub struct PostBuildStep {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    pub platform: Option<String>,
+}
+
+impl PostBuildStep {
+    pub fn is_active(&self) -> bool {
+        self.platform.as_deref().is_none_or(|platform| platform == current_platform())
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -564,12 +573,33 @@ pub struct Workspace {
     pub runner: Vec<String>,
     #[serde(default)]
     pub forbid: Vec<ForbidRule>,
+    pub windows: Option<WorkspacePlatform>,
+    pub linux: Option<WorkspacePlatform>,
+    pub macos: Option<WorkspacePlatform>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePlatform {
+    pub runner: Option<Vec<String>>,
+}
+
+impl Workspace {
+    pub fn runner(&self) -> Vec<String> {
+        let overlay = match current_platform() {
+            "windows" => &self.windows,
+            "macos" => &self.macos,
+            _ => &self.linux,
+        };
+        overlay.as_ref().and_then(|platform| platform.runner.clone()).unwrap_or_else(|| self.runner.clone())
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceBuild {
     pub compiler: Option<String>,
+    pub freestanding: Option<bool>,
 }
 
 pub enum AnyManifest {
@@ -619,6 +649,9 @@ fn validate_post_build(steps: &[PostBuildStep]) -> Result<()> {
     for step in steps {
         if step.tool.is_some() == step.command.is_some() {
             bail!("each [[post-build]] step needs exactly one of `tool` (a program in the workspace) or `command`");
+        }
+        if let Some(platform) = step.platform.as_deref().filter(|platform| !PLATFORMS.contains(platform)) {
+            bail!("a [[post-build]] step names platform `{platform}`, use one of {PLATFORMS:?}");
         }
     }
     Ok(())
@@ -866,5 +899,44 @@ mod tests {
     fn rejects_ambiguous_dependency() {
         let manifest = parse("[package]\nname = \"ok\"\n[dependencies]\nx = { git = \"u\", path = \"p\" }").unwrap();
         assert!(manifest.dependencies["x"].source().is_err());
+    }
+
+    #[test]
+    fn picks_the_current_platform_runner() {
+        let workspace: WorkspaceManifest = toml::from_str(
+            r#"
+            [workspace]
+            runner = ["qemu", "-accel", "kvm"]
+
+            [workspace.windows]
+            runner = ["qemu", "-accel", "whpx"]
+            "#,
+        )
+        .unwrap();
+        let expected = if cfg!(windows) { "whpx" } else { "kvm" };
+        assert_eq!(workspace.workspace.runner()[2], expected);
+    }
+
+    #[test]
+    fn keeps_post_build_steps_to_their_platform() {
+        let manifest = parse("[package]
+name = \"ok\"
+[[post-build]]
+command = \"x\"
+platform = \"linux\"").unwrap();
+        assert_eq!(manifest.post_build[0].is_active(), current_platform() == "linux");
+        assert!(parse("[package]
+name = \"ok\"
+[[post-build]]
+command = \"x\"
+platform = \"beos\"").is_err());
+    }
+
+    #[test]
+    fn reads_freestanding_from_the_workspace() {
+        let workspace: WorkspaceManifest = toml::from_str("[workspace]
+[build]
+freestanding = true").unwrap();
+        assert_eq!(workspace.build.freestanding, Some(true));
     }
 }
