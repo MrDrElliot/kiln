@@ -8,12 +8,20 @@ use std::process::Command;
 
 pub const BUILT_IN_NAMES: &[&str] = &["gcc", "clang", "msvc", "default"];
 
-// A clang that targets MSVC by default skips CMake's GNU depfile setup, and the Generic platform never adds it back.
+// A clang that targets MSVC by default skips CMake's GNU depfile and build type flags, and the Generic platform never adds them back.
 const FREESTANDING_DEFINITIONS: &[&str] = &[
     "-DCMAKE_SYSTEM_NAME=Generic",
     "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
     "-DCMAKE_DEPFILE_FLAGS_C=-MD -MT <DEP_TARGET> -MF <DEP_FILE>",
     "-DCMAKE_DEPFILE_FLAGS_CXX=-MD -MT <DEP_TARGET> -MF <DEP_FILE>",
+    "-DCMAKE_C_FLAGS_DEBUG=-g -O0",
+    "-DCMAKE_CXX_FLAGS_DEBUG=-g -O0",
+    "-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG",
+    "-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG",
+    "-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O2 -g -DNDEBUG",
+    "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O2 -g -DNDEBUG",
+    "-DCMAKE_C_FLAGS_MINSIZEREL=-Os -DNDEBUG",
+    "-DCMAKE_CXX_FLAGS_MINSIZEREL=-Os -DNDEBUG",
 ];
 
 const REFLECTION_PROBE: &str = "constexpr auto kiln_probe = ^^int;\nint main() { return 0; }\n";
